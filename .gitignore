@@ -1,0 +1,69 @@
+# ───────────── 비밀정보 — 절대 커밋 금지 ─────────────
+# .gitignore 는 1차 방어선일 뿐이다. 커밋 전 `git diff --staged` 로 직접 확인한다.
+.env
+.env.*
+!.env.example
+secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+*credential*
+*secret*
+service-account*.json
+.netrc
+
+# ───────────── 데이터 ─────────────
+data/raw/
+data/private/
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.db
+
+# 고객·개인 데이터는 저장소에 넣지 않는다
+customers/
+pii/
+
+# ───────────── 로그 · 실행 산출물 ─────────────
+logs/
+*.log
+tmp/
+.cache/
+
+# ───────────── Python ─────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# ───────────── Node ─────────────
+node_modules/
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.next/
+.nuxt/
+.svelte-kit/
+coverage/
+
+# ───────────── 에디터 · OS ─────────────
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
