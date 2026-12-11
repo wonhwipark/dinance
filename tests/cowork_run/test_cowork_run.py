@@ -1,0 +1,547 @@
+"""scripts/cowork_run.py 의 순수 함수와 안전 장치 시험. AI 를 호출하지 않는다.
+
+    python -m unittest discover -s tests/cowork_run -v
+    python -m pytest tests/cowork_run -q          # pytest 가 있으면
+"""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "cowork_run.py"
+spec = importlib.util.spec_from_file_location("cowork_run", SCRIPT)
+cr = importlib.util.module_from_spec(spec)
+sys.modules["cowork_run"] = cr          # dataclass + from __future__ annotations 에 필요
+spec.loader.exec_module(cr)
+
+
+def cand(ai, slug, **kw):
+    base = {"slug": slug, "title": f"{slug} title", "who_pays": "소상공인",
+            "current_spend": {"what": "대행사", "monthly_krw_low": 300000, "monthly_krw_high": 900000,
+                              "evidence": "https://example.com/pricing (2026-12)"},
+            "replacement_price_krw": 39000, "why_one_tenth": "x", "mvp_2weeks": "y",
+            "validation_signal": "결제 3건"}
+    base.update(kw)
+    return cr.validate_candidate(base, ai, set())
+
+
+class TestPickJson(unittest.TestCase):
+    def test_plain(self):
+        self.assertEqual(cr.pick_json('{"a": 1}'), {"a": 1})
+
+    def test_code_fence_and_prose(self):
+        text = '설명입니다.\n```json\n{"slug": "x", "n": {"k": [1, 2]}}\n```\n끝'
+        self.assertEqual(cr.pick_json(text, "slug")["n"], {"k": [1, 2]})
+
+    def test_skips_object_without_required_key(self):
+        text = '{"noise": 1} 그리고 {"attacks": []}'
+        self.assertEqual(cr.pick_json(text, "attacks"), {"attacks": []})
+
+    def test_no_json_raises(self):
+        with self.assertRaises(ValueError):
+            cr.pick_json("JSON 이 없다")
+
+    def test_missing_required_key_raises(self):
+        with self.assertRaises(ValueError):
+            cr.pick_json('{"a": 1}', "slug")
+
+    def test_truncated_json_raises(self):
+        with self.assertRaises(ValueError):
+            cr.pick_json('{"slug": "x", "n": ')
+
+
+class TestSlug(unittest.TestCase):
+    def test_normalizes(self):
+        self.assertEqual(cr.normalize_slug("AI Resume_Review!"), "ai-resume-review")
+
+    def test_truncates_to_40(self):
+        self.assertLessEqual(len(cr.normalize_slug("a" * 80)), 40)
+
+    def test_unfixable_raises(self):
+        with self.assertRaises(ValueError):
+            cr.normalize_slug("!!!")
+
+    def test_regex(self):
+        self.assertTrue(cr.SLUG_RE.match("ai-resume"))
+        for bad in ("-a", "a-", "A-b", "a_b", "a", "x" * 41):
+            self.assertIsNone(cr.SLUG_RE.match(bad), bad)
+
+
+class TestValidateCandidate(unittest.TestCase):
+    def test_ok(self):
+        c = cand("gemini", "good-idea")
+        self.assertEqual(c["spend_high"], 900000)
+        self.assertFalse(c["evidence_missing"])
+
+    def test_missing_key_raises(self):
+        with self.assertRaises(ValueError):
+            cr.validate_candidate({"slug": "x"}, "gemini", set())
+
+    def test_evidence_missing_is_flagged_not_hidden(self):
+        c = cand("gpt", "no-proof", current_spend={"what": "툴", "evidence": ""})
+        self.assertTrue(c["evidence_missing"])
+        self.assertEqual(c["spend_evidence"], "미확인")
+
+    def test_amount_not_invented(self):
+        c = cand("gpt", "no-amount", current_spend={"what": "툴", "evidence": "문서"})
+        self.assertIsNone(c["spend_high"])
+        self.assertTrue(c["evidence_missing"])
+
+    def test_slug_collision_gets_ai_suffix(self):
+        c = cr.validate_candidate({"slug": "dup", "title": "t", "who_pays": "w",
+                                   "current_spend": {"what": "w", "evidence": "e"},
+                                   "replacement_price_krw": 1, "why_one_tenth": "x",
+                                   "mvp_2weeks": "y", "validation_signal": "z"}, "claude", {"dup"})
+        self.assertEqual(c["slug"], "dup-claude")
+
+    def test_comma_numbers(self):
+        c = cand("gemini", "commas", current_spend={"what": "w", "monthly_krw_high": "1,200,000",
+                                                    "evidence": "e"})
+        self.assertEqual(c["spend_high"], 1200000)
+
+
+def attack(attacker, target_ai, severities, cands):
+    rs = [{"reason": f"r{i}", "severity": s, "basis": "b"} for i, s in enumerate(severities)]
+    return cr.normalize_attacks({"attacks": [{"target": cands[target_ai]["slug"], "reasons": rs}]},
+                                attacker, cands)
+
+
+class TestNormalizeAttacks(unittest.TestCase):
+    def setUp(self):
+        self.c = {"gemini": cand("gemini", "g-idea"), "gpt": cand("gpt", "p-idea"),
+                  "claude": cand("claude", "c-idea")}
+
+    def test_max_three_reasons(self):
+        out = attack("gemini", "gpt", [3, 3, 3, 3, 3], self.c)
+        self.assertEqual(len(out["gpt"]), 3)
+
+    def test_cannot_attack_own_candidate(self):
+        self.assertEqual(attack("gemini", "gemini", [3, 3, 3], self.c), {})
+
+    def test_unknown_target_ignored(self):
+        out = cr.normalize_attacks({"attacks": [{"target": "nope", "reasons": [{"reason": "x"}]}]},
+                                   "gemini", self.c)
+        self.assertEqual(out, {})
+
+    def test_severity_clamped_and_basis_defaulted(self):
+        out = cr.normalize_attacks({"attacks": [{"target": "p-idea", "reasons": [
+            {"reason": "x", "severity": 99}, {"reason": "y", "severity": -4}]}]}, "gemini", self.c)
+        self.assertEqual([r["severity"] for r in out["gpt"]], [5, 1])
+        self.assertEqual(out["gpt"][0]["basis"], "근거 미제시")
+
+    def test_attack_ids_unique(self):
+        out = attack("gemini", "gpt", [3, 3, 3], self.c)
+        ids = [r["id"] for r in out["gpt"]]
+        self.assertEqual(len(set(ids)), 3)
+
+
+def world(survive, conceded=(), scores=(8, 8)):
+    """gpt 후보 하나를 두 공격자(gemini, claude)가 3개씩 공격하는 상황을 만든다."""
+    c = {"gemini": cand("gemini", "g-idea"), "gpt": cand("gpt", "p-idea"),
+         "claude": cand("claude", "c-idea")}
+    atk = {"gemini": attack("gemini", "gpt", [3, 3, 5], c), "claude": attack("claude", "gpt", [3, 3, 3], c),
+           "gpt": {}}
+    ids = [r["id"] for a in ("gemini", "claude") for r in atk[a]["gpt"]]
+    rebut = {"gpt": {i: {"conceded": i in conceded, "rebuttal": "r"} for i in ids}}
+    verd = {j: {"gpt": {"score": scores[n], "survived": {i: i in survive for i in ids}}}
+            for n, j in enumerate(("gemini", "claude"))}
+    return c, atk, rebut, verd, ids
+
+
+class TestTally(unittest.TestCase):
+    def row(self, rows, ai="gpt"):
+        return next(r for r in rows if r["ai"] == ai)
+
+    def test_all_survive_is_eligible(self):
+        c, a, r, v, ids = world(survive=set(world(())[4]))
+        row = self.row(cr.tally(c, a, r, v))
+        self.assertEqual((row["survived"], row["attacks"]), (6, 6))
+        self.assertTrue(row["eligible"])
+
+    def test_threshold_is_two_thirds(self):
+        ids = world(())[4]
+        for k, expected in ((4, True), (3, False)):
+            c, a, r, v, _ = world(survive=set(ids[:k]) | {ids[2]} if k == 4 else set(ids[:3]))
+            row = self.row(cr.tally(c, a, r, v))
+            self.assertEqual(row["need"], 4)
+
+    def test_critical_failure_disqualifies_even_with_high_survival(self):
+        c, a, r, v, ids = world(survive=set(world(())[4]))
+        critical = next(x["id"] for x in a["gemini"]["gpt"] if x["severity"] == 5)
+        for j in v:                                   # 치명 공격만 방어 실패
+            v[j]["gpt"]["survived"][critical] = False
+        row = self.row(cr.tally(c, a, r, v))
+        self.assertEqual(row["survived"], 5)
+        self.assertEqual(row["lost_critical"], 1)
+        self.assertFalse(row["eligible"])
+
+    def test_concession_overrides_juror_approval(self):
+        c, a, r, v, ids = world(survive=set(world(())[4]), conceded=set(world(())[4][:1]))
+        row = self.row(cr.tally(c, a, r, v))
+        self.assertEqual(row["survived"], 5)
+
+    def test_split_jurors_count_as_failed(self):
+        c, a, r, v, ids = world(survive=set(world(())[4]))
+        v["claude"]["gpt"]["survived"][ids[0]] = False      # 한 명만 실패 → 보수적으로 실패
+        self.assertEqual(self.row(cr.tally(c, a, r, v))["survived"], 5)
+
+    def test_missing_verdict_is_not_survival(self):
+        c, a, r, v, ids = world(survive=set(world(())[4]))
+        v.pop("gemini")
+        row = self.row(cr.tally(c, a, r, v))
+        self.assertEqual(row["survived"], 0)
+        self.assertFalse(row["eligible"])
+
+    def test_no_attacks_is_not_eligible(self):
+        c = {"gemini": cand("gemini", "g-idea"), "gpt": cand("gpt", "p-idea")}
+        row = self.row(cr.tally(c, {"gemini": {}, "gpt": {}}, {}, {}))
+        self.assertFalse(row["eligible"])
+
+    def test_eligible_ranked_first_then_score(self):
+        c, a, r, v, ids = world(survive=set(world(())[4]), scores=(9, 9))
+        rows = cr.tally(c, a, r, v)
+        self.assertEqual(rows[0]["ai"], "gpt")
+        self.assertTrue(rows[0]["eligible"])
+
+
+BOARD = """# BOARD
+
+## Backlog
+
+| ID | 아이템 | 제안자 | 등록일 | 한 줄 설명 |
+|---|---|---|---|---|
+| — | — | — | — | — |
+
+---
+
+## Research — Gemini
+
+| ID | 아이템 | 담당 | 시작일 | 산출물 | 상태 |
+|---|---|---|---|---|---|
+| **DIN-001** | 체계 | Claude | 2026-12-10 | 저장소 | 완료 |
+"""
+
+
+class TestBoard(unittest.TestCase):
+    def test_placeholder_replaced(self):
+        out = cr.add_board_row(BOARD, "Backlog", ["**DIN-002**", "`idea`", "GPT", "2026-12-11", "설명"],
+                               key="`idea`")
+        self.assertIn("| **DIN-002** | `idea` |", out)
+        self.assertNotIn("| — | — | — | — | — |", out)
+
+    def test_append_when_no_placeholder(self):
+        out = cr.add_board_row(BOARD, "Research", ["**DIN-002**", "`x`", "Gemini", "d", "p", "s"], key="`x`")
+        rows = [l for l in out.splitlines() if l.startswith("| **DIN-00")]
+        self.assertEqual(len(rows), 2)
+
+    def test_idempotent(self):
+        once = cr.add_board_row(BOARD, "Backlog", ["a", "`idea`", "b", "c", "d"], key="`idea`")
+        twice = cr.add_board_row(once, "Backlog", ["a", "`idea`", "b", "c", "d"], key="`idea`")
+        self.assertEqual(once, twice)
+
+    def test_other_sections_untouched(self):
+        out = cr.add_board_row(BOARD, "Backlog", ["a", "`idea`", "b", "c", "d"], key="`idea`")
+        self.assertIn("| **DIN-001** | 체계 | Claude |", out)
+
+    def test_missing_section_raises(self):
+        with self.assertRaises(ValueError):
+            cr.add_board_row(BOARD, "Nope", ["a"], key="`zz-unique-key`")
+
+    def test_mentions_slug_uses_word_boundaries(self):
+        self.assertFalse(cr.mentions_slug(BOARD, "research"))     # 'Research' 절 제목과 대소문자·경계 구분
+        self.assertFalse(cr.mentions_slug("| ai-resume-pro |", "ai-resume"))   # 더 긴 슬러그의 일부
+        self.assertTrue(cr.mentions_slug("| `ai-resume` |", "ai-resume"))
+        self.assertTrue(cr.mentions_slug("research/ai-resume/README.md", "ai-resume"))
+
+    def test_next_ids(self):
+        self.assertEqual(cr.next_din_id("DIN-001 DIN-007", "DIN-003"), "DIN-008")
+        self.assertEqual(cr.next_din_id(""), "DIN-001")
+        self.assertEqual(cr.next_decision_id("## D-001: a\n## D-004: b"), "D-005")
+
+
+class TestVerdict(unittest.TestCase):
+    def test_stop_checked(self):
+        self.assertEqual(cr.research_verdict("- [ ] 진행 권장\n- [x] **중단 권장** — 이유"), "stop")
+
+    def test_ok_checked(self):
+        self.assertEqual(cr.research_verdict("- [x] 진행 권장\n- [ ] 중단 권장 — 이유:"), "ok")
+
+    def test_unchecked_only_is_unknown(self):
+        self.assertEqual(cr.research_verdict("- [ ] 진행 권장\n- [ ] 중단 권장"), "unknown")
+
+    def test_uppercase_x(self):
+        self.assertEqual(cr.research_verdict("- [X] 중단 권장"), "stop")
+
+
+class TestSafety(unittest.TestCase):
+    def test_secret_scan_detects(self):
+        for s in ("key=sk-" + "a" * 30, "ghp_" + "b" * 30, "AIza" + "c" * 35,
+                  "-----BEGIN RSA " + "PRIVATE KEY-----", "AKIA" + "D" * 16):
+            self.assertTrue(cr.scan_secrets(s), s)
+
+    def test_secret_scan_clean(self):
+        self.assertEqual(cr.scan_secrets("그냥 문서 sk-short 와 AKIA 짧음"), [])
+
+    def test_read_mode_cannot_write(self):
+        """읽기 모드 명령에는 쓰기 권한이 들어가지 않아야 한다."""
+        claude = cr.build_argv("claude", write=False)
+        self.assertIn("dontAsk", claude)
+        denied = claude[claude.index("--disallowedTools") + 1].split(",")
+        for tool in ("Write", "Edit", "Bash"):
+            self.assertIn(tool, denied)
+        allowed = claude[claude.index("--allowedTools") + 1]
+        self.assertNotIn("Write", allowed)
+        codex = cr.build_argv("gpt", write=False)
+        self.assertEqual(codex[codex.index("-s") + 1], "read-only")
+
+    def test_write_mode_forbids_git_mutation(self):
+        claude = cr.build_argv("claude", write=True)
+        denied = claude[claude.index("--disallowedTools") + 1]
+        for g in ("git push", "git commit", "git add"):
+            self.assertIn(g, denied)
+        codex = cr.build_argv("gpt", write=True)
+        self.assertEqual(codex[codex.index("-s") + 1], "workspace-write")
+        self.assertNotIn("danger-full-access", codex)
+
+    def test_prompts_go_through_stdin_not_argv(self):
+        for key in ("claude", "gpt"):
+            argv = cr.build_argv(key, write=False)
+            self.assertTrue(all(len(a) < 400 for a in argv), key)
+
+    def test_stage_prompts_forbid_git_and_limit_scope(self):
+        self.assertIn("git", cr.prompt_gemini_stage("x-y", "t"))
+        for p in (cr.prompt_gemini_stage("x-y", "t"), cr.prompt_gpt_stage("x-y"),
+                  cr.prompt_claude_stage("x-y")):
+            self.assertIn("x-y", p)
+            self.assertIn("쓰기 범위", p)
+
+    def test_research_prompt_forbids_inventing_spend(self):
+        p = cr.prompt_gemini_stage("x-y", "t")
+        self.assertIn("추정해서 채우지 않는다", p)
+        self.assertIn("현재 지불 중인 대체 비용", p)
+
+    def test_principle_in_ideation_prompt(self):
+        p = cr.prompt_propose("gemini", [])
+        self.assertIn("1/10", p)
+        self.assertIn("지어내지 않는다", p)
+
+
+class TestCli(unittest.TestCase):
+    def test_exactly_one_of_ideate_or_slug(self):
+        self.assertEqual(cr.main([]), cr.EXIT_USAGE)
+        self.assertEqual(cr.main(["--ideate", "--slug", "a-b"]), cr.EXIT_USAGE)
+
+    def test_bad_slug(self):
+        self.assertEqual(cr.main(["--slug", "Bad_Slug", "--topic", "x"]), cr.EXIT_USAGE)
+
+    def test_topic_required_when_starting_from_gemini(self):
+        self.assertEqual(cr.main(["--slug", "ok-slug"]), cr.EXIT_USAGE)
+
+    def test_timeout_floor(self):
+        self.assertEqual(cr.main(["--slug", "ok-slug", "--topic", "x", "--timeout", "5"]), cr.EXIT_USAGE)
+
+
+import json
+import re
+import shutil
+import tempfile
+
+
+def fake_proposal(slug):
+    return json.dumps({"slug": slug, "title": f"{slug} 서비스", "who_pays": "소상공인",
+                       "current_spend": {"what": "대행사", "monthly_krw_low": 300000,
+                                         "monthly_krw_high": 900000, "evidence": "https://x.example (2026-12)"},
+                       "replacement_price_krw": 39000, "why_one_tenth": "자동화", "mvp_2weeks": "폼",
+                       "validation_signal": "결제 3건", "legal_flags": [], "unknowns": ["수요 규모"]})
+
+
+class IdeateFlow(unittest.TestCase):
+    """AI 호출을 고정 응답으로 대체해 선정·등록 흐름을 끝까지 돌린다."""
+
+    SLUGS = {"gemini": "g-idea", "gpt": "p-idea", "claude": "c-idea"}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        (self.tmp / ".cowork").mkdir()
+        (self.tmp / ".cowork" / "BOARD.md").write_text(BOARD, encoding="utf-8")
+        (self.tmp / ".cowork" / "DECISIONS.md").write_text("# D\n\n## D-001: 첫 결정\n", encoding="utf-8")
+        for d in ("research", "proposals", "src"):
+            (self.tmp / d).mkdir()
+        self.saved = {k: getattr(cr, k) for k in ("ROOT", "BOARD", "DECISIONS", "IDEATION", "call_ai", "ensure_clis")}
+        cr.ROOT, cr.BOARD = self.tmp, self.tmp / ".cowork" / "BOARD.md"
+        cr.DECISIONS, cr.IDEATION = self.tmp / ".cowork" / "DECISIONS.md", self.tmp / ".cowork" / "ideation"
+        cr.ensure_clis = lambda keys, dry=False: None
+        self.ctx = cr.Ctx(dry=False, timeout=60, run_dir=self.tmp / "runs")
+        self.judge_survive = True
+        self.calls = []
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(cr, k, v)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def fake(self, ctx, key, prompt, *, write, label):
+        self.calls.append((key, label, write))
+        if label == "propose":
+            return "```json\n" + fake_proposal(self.SLUGS[key]) + "\n```"
+        if label == "attack":
+            others = [s for k, s in self.SLUGS.items() if k != key]
+            return json.dumps({"attacks": [{"target": s, "reasons": [
+                {"reason": f"{s} 실패 {i}", "severity": 3, "basis": "논리"} for i in range(3)]} for s in others]})
+        if label == "rebut":
+            ids = re.findall(r"id=(\S+)", prompt)
+            return json.dumps({"rebuttals": [{"id": i, "conceded": False, "rebuttal": "반박"} for i in ids]})
+        if label == "judge":
+            out = []
+            for block in prompt.split("### 후보 slug=")[1:]:
+                slug = block.split("\n", 1)[0].strip()
+                ids = re.findall(r"id=(\S+)", block)
+                score = 9 if slug == "p-idea" else 6
+                out.append({"target": slug, "score": score,
+                            "attack_results": [{"id": i, "survived": self.judge_survive} for i in ids]})
+            return json.dumps({"verdicts": out})
+        raise AssertionError(label)
+
+    def test_full_ideation_registers_top_candidate(self):
+        cr.call_ai = self.fake
+        self.assertEqual(cr.ideate(self.ctx, push=False), 0)
+        self.assertEqual(len(self.calls), 12)                       # 3 + 3 + 3 + 3
+        self.assertTrue(all(w is False for _, _, w in self.calls))   # 전부 읽기 전용
+        board = cr.BOARD.read_text(encoding="utf-8")
+        self.assertIn("`p-idea`", board)                              # 최고 점수 후보
+        self.assertIn("DIN-002", board)
+        self.assertNotIn("| — | — | — | — | — |", board)
+        dec = cr.DECISIONS.read_text(encoding="utf-8")
+        self.assertIn("## D-002", dec)
+        self.assertIn("p-idea", dec)
+        self.assertEqual(len(list(cr.IDEATION.glob("*.md"))), 1)
+
+    def test_no_candidate_survives_means_nothing_registered(self):
+        cr.call_ai = self.fake
+        self.judge_survive = False
+        before = (cr.BOARD.read_text(encoding="utf-8"), cr.DECISIONS.read_text(encoding="utf-8"))
+        self.assertEqual(cr.ideate(self.ctx, push=False), cr.EXIT_NO_PICK)
+        self.assertEqual(before, (cr.BOARD.read_text(encoding="utf-8"), cr.DECISIONS.read_text(encoding="utf-8")))
+
+    def test_unparseable_response_raises_instead_of_guessing(self):
+        cr.call_ai = lambda ctx, key, prompt, *, write, label: "죄송합니다. 답할 수 없습니다."
+        with self.assertRaises(ValueError):
+            cr.ideate(self.ctx, push=False)
+
+    def test_dry_run_calls_nothing_and_writes_nothing(self):
+        cr.call_ai = self.fake
+        ctx = cr.Ctx(dry=True, timeout=60, run_dir=self.tmp / "runs")
+        before = cr.BOARD.read_text(encoding="utf-8")
+        self.assertEqual(cr.ideate(ctx, push=False), 0)
+        self.assertEqual(before, cr.BOARD.read_text(encoding="utf-8"))
+        self.assertFalse((self.tmp / "runs").exists())
+
+
+class PipelineFlow(unittest.TestCase):
+    """파이프라인의 단계 순서, 중단 판정, 승인 게이트를 시험한다."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        (self.tmp / ".cowork").mkdir()
+        (self.tmp / ".cowork" / "BOARD.md").write_text(BOARD, encoding="utf-8")
+        (self.tmp / ".cowork" / "DECISIONS.md").write_text("# D\n", encoding="utf-8")
+        self.saved = {k: getattr(cr, k) for k in ("ROOT", "BOARD", "DECISIONS", "call_ai", "ensure_clis",
+                                                  "scaffold", "run_pytest")}
+        cr.ROOT, cr.BOARD, cr.DECISIONS = self.tmp, self.tmp / ".cowork" / "BOARD.md", self.tmp / ".cowork" / "DECISIONS.md"
+        cr.ensure_clis = lambda keys, dry=False: None
+        cr.scaffold = lambda slug, dry: (self.tmp / "research" / slug).mkdir(parents=True, exist_ok=True)
+        cr.run_pytest = lambda slug: True
+        self.order, self.research_verdict, self.proposal_verdict = [], "- [x] 진행 권장", "- [x] Build 진행"
+        self.ctx = cr.Ctx(dry=False, timeout=60, run_dir=self.tmp / "runs")
+        cr.call_ai = self.fake
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(cr, k, v)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write(self, rel, body):
+        p = self.tmp / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body + "\n" + "내용 " * 80, encoding="utf-8")
+
+    def fake(self, ctx, key, prompt, *, write, label):
+        self.order.append(key)
+        self.assertTrue(write)
+        if key == "gemini":
+            self.write("research/my-item/README.md", "# 리서치\n현재 지불 중인 대체 비용\n" + self.research_verdict)
+        elif key == "gpt":
+            self.write("proposals/my-item/README.md", "# 제안\n" + self.proposal_verdict)
+            self.write("marketing/my-item/README.md", "# GTM")
+        else:
+            self.write("src/my-item/app.py", "x = 1")
+        return "ok"
+
+    def run_pipe(self, start="gemini", auto=True):
+        return cr.pipeline(self.ctx, "my-item", "주제", start, auto, push=False)
+
+    def test_order_and_board_fallback(self):
+        self.assertEqual(self.run_pipe(), 0)
+        self.assertEqual(self.order, ["gemini", "gpt", "claude"])
+        self.assertTrue(cr.mentions_slug(cr.BOARD.read_text(encoding="utf-8"), "my-item"))
+
+    def test_stop_verdict_halts_before_proposal(self):
+        self.research_verdict = "- [x] **중단 권장** — 수요 없음"
+        self.assertEqual(self.run_pipe(), cr.EXIT_STOPPED)
+        self.assertEqual(self.order, ["gemini"])
+
+    def test_stop_verdict_in_proposal_halts_before_build(self):
+        self.proposal_verdict = "- [x] 중단 권장 — 단위 경제학 음수"
+        self.assertEqual(self.run_pipe(), cr.EXIT_STOPPED)
+        self.assertEqual(self.order, ["gemini", "gpt"])
+
+    def test_gate_declined_skips_build_and_explains_resume(self):
+        saved_input, saved_tty = __builtins__["input"] if isinstance(__builtins__, dict) else __builtins__.input, sys.stdin.isatty
+        import builtins
+        builtins.input = lambda prompt="": "n"
+        sys.stdin.isatty = lambda: True
+        try:
+            self.assertEqual(self.run_pipe(auto=False), 0)
+        finally:
+            builtins.input = saved_input
+            sys.stdin.isatty = saved_tty
+        self.assertEqual(self.order, ["gemini", "gpt"])
+
+    def test_gate_without_tty_defaults_to_no(self):
+        saved_tty = sys.stdin.isatty
+        sys.stdin.isatty = lambda: False
+        try:
+            self.assertEqual(self.run_pipe(auto=False), 0)
+        finally:
+            sys.stdin.isatty = saved_tty
+        self.assertEqual(self.order, ["gemini", "gpt"])
+
+    def test_resume_from_claude_requires_proposal(self):
+        self.assertEqual(self.run_pipe(start="claude"), cr.EXIT_STAGE)
+        self.assertEqual(self.order, [])
+
+    def test_resume_from_claude_runs_only_build(self):
+        self.write("proposals/my-item/README.md", "- [x] Build 진행")
+        self.assertEqual(self.run_pipe(start="claude"), 0)
+        self.assertEqual(self.order, ["claude"])
+
+    def test_failing_tests_return_code_and_no_push(self):
+        cr.run_pytest = lambda slug: False
+        pushed = []
+        saved = cr.commit_and_push
+        cr.commit_and_push = lambda *a, **k: pushed.append(a) or True
+        try:
+            self.assertEqual(cr.pipeline(self.ctx, "my-item", "t", "gemini", True, push=True), cr.EXIT_TESTS)
+        finally:
+            cr.commit_and_push = saved
+        self.assertEqual(pushed, [])
+
+    def test_missing_output_fails_stage(self):
+        cr.call_ai = lambda ctx, key, prompt, *, write, label: "ok"      # 파일을 만들지 않는 AI
+        self.assertEqual(self.run_pipe(), cr.EXIT_STAGE)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

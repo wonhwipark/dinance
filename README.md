@@ -40,7 +40,8 @@ dinance/
 ├── src/                   MVP 코드 (Claude Code)
 ├── tests/                 테스트 (Claude Code)
 ├── scripts/
-│   └── new_project.sh     프로젝트 스캐폴딩 생성
+│   ├── new_project.sh     프로젝트 스캐폴딩 생성
+│   └── cowork_run.py      3-AI 오케스트레이터 (Gemini → GPT → Claude)
 └── .github/               PR·이슈 템플릿
 ```
 
@@ -86,6 +87,54 @@ bash scripts/new_project.sh my-first-idea
 # 3. 보드에 등록
 #   .cowork/BOARD.md 의 Backlog 에 한 줄 추가
 ```
+
+---
+
+## 자동 실행 — 3-AI 오케스트레이터
+
+`scripts/cowork_run.py`가 설치된 `gemini` · `codex` · `claude` CLI를 비대화형으로 호출해
+단계를 순서대로 돌린다. 표준 라이브러리만 쓴다.
+
+```bash
+# 아이디어 발굴부터 시작 — 3-AI가 후보 1개씩 내고 서로 공격한 뒤, 반박을 통과한 1개를 BOARD에 등록
+python3 scripts/cowork_run.py --ideate
+
+# 특정 아이템 전체 실행 — Gemini 리서치 → GPT 제안서 → (승인) → Claude 구현·테스트 → 커밋·푸시
+python3 scripts/cowork_run.py --slug <이름> --topic "<주제>" --push
+```
+
+> **Windows**: `python3`가 스토어 스텁이면 `python`으로 실행한다.
+
+| 옵션 | 설명 |
+|---|---|
+| `--ideate` | 주제 없이 후보 발굴 → 교차 Red-team → `BOARD.md`·`DECISIONS.md`에 1개 등록 |
+| `--slug`, `--topic` | 특정 아이템으로 파이프라인 실행. 폴더가 없으면 `new_project.sh` 자동 호출 |
+| `--from gemini\|gpt\|claude` | 중단된 단계부터 이어서 실행 |
+| `--auto` | 구현 전 사용자 승인(y/N) 생략 |
+| `--push` | 완료 후 `git add` · `commit` · `push origin main` |
+| `--check` | 3개 CLI 설치와 필요한 플래그만 점검 |
+| `--dry-run` | 실행할 명령만 출력. AI 호출·파일 변경·푸시 없음 |
+
+**알아둘 것**
+
+- **실제로 AI를 호출한다.** 구독 한도나 API 비용이 든다. `--ideate`는 12회, `--slug`는 3회다.
+  처음에는 `--dry-run`과 `--check`로 확인한다
+- **아이디어가 채택되지 않을 수 있다.** 반박을 통과한 후보가 없으면 억지로 고르지 않고 종료 코드 3으로 끝난다
+- **리서치나 제안서 판정이 `중단 권장`이면 구현으로 넘어가지 않는다** (종료 코드 4)
+- **테스트는 AI의 보고가 아니라 스크립트가 직접 pytest로 돌려 판단한다.** 실패하면 푸시하지 않는다 (`pip install pytest` 필요)
+- 읽기 단계(아이디어 발굴)는 파일 쓰기가 막힌 읽기 전용 모드로 호출한다. 쓰기 단계에서도 AI의 `git commit/push`는 금지한다
+- `--push`는 커밋 전에 API 키 패턴을 검사하고, 의심되면 스테이징을 되돌리고 멈춘다
+- 호출 로그(프롬프트·응답 원문)는 `.cowork/runs/`에 남는다. 커밋되지 않는다
+
+필요한 CLI
+
+| AI | CLI | 설치 |
+|---|---|---|
+| Gemini | `gemini` | `npm install -g @google/gemini-cli` |
+| GPT | `codex` | `npm install -g @openai/codex` |
+| Claude Code | `claude` | `winget install Anthropic.ClaudeCode` 또는 `npm install -g @anthropic-ai/claude-code` |
+
+---
 
 각 AI는 자기 진입점 문서를 먼저 읽는다.
 
