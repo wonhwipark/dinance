@@ -221,6 +221,30 @@ BOARD = """# BOARD
 | ID | 아이템 | 담당 | 시작일 | 산출물 | 상태 |
 |---|---|---|---|---|---|
 | **DIN-001** | 체계 | Claude | 2026-12-10 | 저장소 | 완료 |
+
+---
+
+## Proposal & Review — GPT
+
+| ID | 아이템 | 담당 | 시작일 | 산출물 | 상태 |
+|---|---|---|---|---|---|
+| — | — | — | — | — | — |
+
+---
+
+## Build — Claude Code
+
+| ID | 아이템 | 담당 | 시작일 | 산출물 | 상태 |
+|---|---|---|---|---|---|
+| — | — | — | — | — | — |
+
+---
+
+## Paused
+
+| ID | 아이템 | 상태 |
+|---|---|---|
+| **DIN-009** | `paused-one` | Paused (Red-team Blocked) |
 """
 
 
@@ -229,12 +253,16 @@ class TestBoard(unittest.TestCase):
         out = cr.add_board_row(BOARD, "Backlog", ["**DIN-002**", "`idea`", "GPT", "2026-12-11", "설명"],
                                key="`idea`")
         self.assertIn("| **DIN-002** | `idea` |", out)
-        self.assertNotIn("| — | — | — | — | — |", out)
+        backlog = out.split("## Research")[0]                      # 이 구역의 자리표시만 사라져야 한다
+        self.assertNotIn("| — | — | — | — | — |", backlog)
+        self.assertIn("| — | — | — | — | — | — |", out.split("## Proposal")[1])   # 다른 구역은 그대로
 
     def test_append_when_no_placeholder(self):
         out = cr.add_board_row(BOARD, "Research", ["**DIN-002**", "`x`", "Gemini", "d", "p", "s"], key="`x`")
-        rows = [l for l in out.splitlines() if l.startswith("| **DIN-00")]
-        self.assertEqual(len(rows), 2)
+        research = out.split("## Research")[1].split("## Proposal")[0]
+        rows = [l for l in research.splitlines() if l.startswith("| **DIN-00")]
+        self.assertEqual(len(rows), 2)                              # 기존 DIN-001 + 새 행
+        self.assertIn("`x`", rows[1])                               # 표 끝에 추가
 
     def test_idempotent(self):
         once = cr.add_board_row(BOARD, "Backlog", ["a", "`idea`", "b", "c", "d"], key="`idea`")
@@ -411,8 +439,8 @@ class IdeateFlow(unittest.TestCase):
         self.assertTrue(all(w is False for _, _, w in self.calls))   # 전부 읽기 전용
         board = cr.BOARD.read_text(encoding="utf-8")
         self.assertIn("`p-idea`", board)                              # 최고 점수 후보
-        self.assertIn("DIN-002", board)
-        self.assertNotIn("| — | — | — | — | — |", board)
+        self.assertIn("DIN-010", board)                               # 픽스처의 최대 번호 DIN-009 다음
+        self.assertNotIn("| — | — | — | — | — |", board.split("## Research")[0])
         dec = cr.DECISIONS.read_text(encoding="utf-8")
         self.assertIn("## D-002", dec)
         self.assertIn("p-idea", dec)
@@ -541,6 +569,73 @@ class PipelineFlow(unittest.TestCase):
     def test_missing_output_fails_stage(self):
         cr.call_ai = lambda ctx, key, prompt, *, write, label: "ok"      # 파일을 만들지 않는 AI
         self.assertEqual(self.run_pipe(), cr.EXIT_STAGE)
+
+    # ── --from gpt / claude 일 때 BOARD 자동 등록 ──
+    def board(self):
+        return cr.BOARD.read_text(encoding="utf-8")
+
+    def section_of(self, text, slug):
+        """슬러그가 들어 있는 '## 구역' 제목을 돌려준다."""
+        head = None
+        for line in text.splitlines():
+            if line.startswith("## "):
+                head = line[3:].strip()
+            elif cr.mentions_slug(line, slug) and line.lstrip().startswith("|"):
+                return head
+        return None
+
+    def test_from_gpt_registers_under_proposal_section(self):
+        self.write("research/my-item/README.md", "# 리서치\n- [x] 조건부")
+        self.assertEqual(self.run_pipe(start="gpt"), 0)
+        self.assertTrue(self.section_of(self.board(), "my-item").startswith("Proposal & Review"))
+        self.assertIn("**DIN-010**", self.board())                  # DIN-009 다음 번호
+
+    def test_from_claude_registers_under_build_section(self):
+        self.write("proposals/my-item/README.md", "- [x] Build 진행")
+        self.assertEqual(self.run_pipe(start="claude"), 0)
+        self.assertTrue(self.section_of(self.board(), "my-item").startswith("Build"))
+
+    def test_registers_even_if_the_stage_then_fails(self):
+        """등록은 단계 시작 전에 한다. 입력 파일이 없어 실패해도 항목은 BOARD 에 남는다."""
+        self.assertEqual(self.run_pipe(start="claude"), cr.EXIT_STAGE)
+        self.assertIsNotNone(self.section_of(self.board(), "my-item"))
+
+    def test_existing_entry_is_not_duplicated_or_moved(self):
+        self.write("research/paused-one/README.md", "# r\n- [x] 조건부")
+        self.write("proposals/paused-one/README.md", "- [x] Build 진행")
+        before = self.board()
+        cr.pipeline(self.ctx, "paused-one", None, "claude", True, push=False)
+        self.assertEqual(self.board(), before)                       # Paused 항목을 되살리지 않는다
+        self.assertTrue(self.section_of(self.board(), "paused-one").startswith("Paused"))
+
+    def test_second_run_does_not_register_twice(self):
+        self.write("proposals/my-item/README.md", "- [x] Build 진행")
+        self.run_pipe(start="claude")
+        once = self.board()
+        self.run_pipe(start="claude")
+        self.assertEqual(self.board(), once)
+        self.assertEqual(sum(1 for l in once.splitlines() if "`my-item`" in l), 1)
+
+    def test_from_gemini_does_not_preregister(self):
+        """Gemini 부터 시작하면 등록은 Gemini 단계 뒤의 기존 경로가 맡는다(Research 구역)."""
+        self.assertEqual(self.run_pipe(start="gemini"), 0)
+        self.assertTrue(self.section_of(self.board(), "my-item").startswith("Research"))
+
+    def test_dry_run_does_not_touch_board(self):
+        before = self.board()
+        ctx = cr.Ctx(dry=True, timeout=60, run_dir=self.tmp / "runs")
+        cr.pipeline(ctx, "my-item", None, "gpt", True, push=False)
+        self.assertEqual(self.board(), before)
+
+    def test_missing_board_section_warns_but_does_not_block(self):
+        cr.BOARD.write_text("# BOARD\n\n## Backlog\n\n| ID | 아이템 |\n|---|---|\n| — | — |\n", encoding="utf-8")
+        self.write("research/my-item/README.md", "# r\n- [x] 조건부")
+        self.assertEqual(self.run_pipe(start="gpt"), 0)               # ValueError 로 죽지 않는다
+        self.assertEqual(self.order, ["gpt", "claude"])               # --auto 이므로 구현까지 이어진다
+
+    def test_ensure_board_entry_returns_id_then_none(self):
+        self.assertEqual(cr.ensure_board_entry("brand-new", "gpt", "n"), "DIN-010")
+        self.assertIsNone(cr.ensure_board_entry("brand-new", "gpt", "n"))
 
 
 if __name__ == "__main__":

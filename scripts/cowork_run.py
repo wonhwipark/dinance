@@ -421,6 +421,29 @@ def mentions_slug(text: str, slug: str) -> bool:
     return re.search(rf"(?<![A-Za-z0-9-]){re.escape(slug)}(?![A-Za-z0-9-])", text) is not None
 
 
+BOARD_SECTION = {"gemini": "Research", "gpt": "Proposal & Review", "claude": "Build"}
+BOARD_WHO = {"gemini": "Gemini", "gpt": "GPT", "claude": "Claude"}
+
+
+def ensure_board_entry(slug: str, stage: str, note: str) -> str | None:
+    """BOARD.md 어디에도 슬러그가 없으면 stage 에 맞는 구역에 등록한다. 등록한 항목 ID 를 돌려준다.
+
+    이미 있으면(Paused 구역 포함) 아무것도 하지 않고 None 을 돌려준다. 중복 등록과,
+    멈춰 둔 항목을 조용히 되살리는 일을 막기 위해서다.
+    """
+    board = BOARD.read_text(encoding="utf-8")
+    if mentions_slug(board, slug):
+        return None
+    decisions = DECISIONS.read_text(encoding="utf-8") if DECISIONS.exists() else ""
+    din = next_din_id(board, decisions)
+    out = {"gemini": f"research/{slug}/README.md", "gpt": f"proposals/{slug}/README.md",
+           "claude": f"src/{slug}/"}[stage]
+    BOARD.write_text(add_board_row(board, BOARD_SECTION[stage], [
+        f"**{din}**", f"`{slug}`", BOARD_WHO[stage], dt.date.today().isoformat(), out, note],
+        key=f"`{slug}`"), encoding="utf-8")
+    return din
+
+
 def research_verdict(text: str) -> str:
     """판정 체크박스에서 '중단 권장' 이 체크됐는지 본다. stop | ok | unknown"""
     checked = re.findall(r"-\s*\[[xX]\][^\n]*", text)
@@ -899,6 +922,14 @@ def pipeline(ctx: Ctx, slug: str, topic: str | None, start: str, auto: bool, pus
     paths = [f"research/{slug}", f"proposals/{slug}", f"marketing/{slug}", f"src/{slug}",
              f"tests/{slug}", ".cowork/BOARD.md"]
     try:
+        if start != "gemini" and not ctx.dry:
+            # 중간 단계부터 시작하면 Gemini 의 BOARD 등록이 건너뛰어진다. 없으면 시작 단계 구역에 등록한다.
+            try:
+                din = ensure_board_entry(slug, start, f"--from {start} 로 시작해 자동 등록")
+                if din:
+                    print(f"  BOARD.md 에 {slug} 가 없어 {BOARD_SECTION[start]} 구역에 {din} 로 등록했다.")
+            except (ValueError, OSError) as exc:      # BOARD 구조 문제로 작업 자체를 막지는 않는다
+                print(f"  ⚠ BOARD.md 에 자동 등록하지 못했다({exc}). 수동으로 등록하세요.", file=sys.stderr)
         if "gemini" in order:
             print("\n[1/3] Gemini — 리서치")
             scaffold(slug, ctx.dry)
@@ -911,13 +942,9 @@ def pipeline(ctx: Ctx, slug: str, topic: str | None, start: str, auto: bool, pus
                     print("\n리서치 판정이 '중단 권장' 이다. 파이프라인을 멈춘다.")
                     print(f"  근거: research/{slug}/README.md")
                     return EXIT_STOPPED
-                board = BOARD.read_text(encoding="utf-8")
-                if not mentions_slug(board, slug):
-                    BOARD.write_text(add_board_row(board, "Research", [
-                        f"**{next_din_id(board, DECISIONS.read_text(encoding='utf-8'))}**", f"`{slug}`",
-                        "Gemini", dt.date.today().isoformat(), f"research/{slug}/README.md", "리서치 완료"],
-                        key=f"`{slug}`"), encoding="utf-8")
-                    print("  BOARD.md 에 Gemini 가 항목을 올리지 않아 오케스트레이터가 추가했다.")
+                din = ensure_board_entry(slug, "gemini", "리서치 완료")
+                if din:
+                    print(f"  BOARD.md 에 Gemini 가 항목을 올리지 않아 오케스트레이터가 {din} 로 등록했다.")
 
         if "gpt" in order:
             print("\n[2/3] GPT(Codex) — 제안서·마케팅")
