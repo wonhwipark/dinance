@@ -28,6 +28,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -224,6 +225,32 @@ class Ctx:
     counter: int = 0
 
 
+# 할당량/레이트리밋 자동 대기. 2026-12-12 에 Gemini 무료 등급(분당 5회)에서 실제로 겪었다.
+# 패턴은 그날 관찰한 문구("429", "RetryableQuotaError", "Quota exceeded")에 다른 공급자의
+# 흔한 표현을 더했다. 과도하게 넓히면 진짜 오류까지 재시도하게 되므로 429/레이트리밋 계열로 좁혀 둔다.
+QUOTA_PATTERN = re.compile(r"\b429\b|RetryableQuotaError|Quota exceeded|rate[ _-]?limit|too many requests",
+                           re.IGNORECASE)
+_RETRY_SECONDS_PATTERNS = (
+    re.compile(r"retry in\s+([\d.]+)\s*s", re.IGNORECASE),
+    re.compile(r"retry after\s+(\d+)\s*s", re.IGNORECASE),
+)
+MAX_QUOTA_ATTEMPTS = 6          # 첫 시도 포함. 즉 최대 5회 재시도
+MAX_QUOTA_WAIT_TOTAL = 20 * 60  # 대기만으로 20분을 넘기지 않는다
+DEFAULT_QUOTA_BACKOFF = (15, 30, 60, 120, 180)  # 안내 문구에 숫자가 없을 때 쓰는 표(시도 순서대로)
+QUOTA_WAIT_MARGIN = 2.0         # 안내된 초에 여유를 더해, 경계에서 바로 재시도해 또 걸리는 것을 피한다
+
+
+def _extract_retry_seconds(text: str) -> float | None:
+    for pat in _RETRY_SECONDS_PATTERNS:
+        m = pat.search(text)
+        if m:
+            try:
+                return float(m.group(1))
+            except ValueError:
+                continue
+    return None
+
+
 def _run_dir_rel(run_dir: Path) -> str | None:
     try:
         return run_dir.resolve().relative_to(ROOT).as_posix() + "/"
@@ -277,16 +304,35 @@ def call_ai(ctx: Ctx, key: str, prompt: str, *, write: bool, label: str) -> str:
     ctx.run_dir.mkdir(parents=True, exist_ok=True)
     (ctx.run_dir / f"{tag}.prompt.txt").write_text(prompt, encoding="utf-8")
     exclude = _run_dir_rel(ctx.run_dir)
+    # before 는 재시도 전체를 통틀어 한 번만 찍는다. 재시도 사이에 찍으면, 할당량 오류로 죽기
+    # 직전에 몰래 쓰인 파일이 "이전 시도의 before"에 이미 포함돼 다음 시도에서는 안 잡힌다.
     before = repo_changed_paths(exclude) if not write else None
 
     env = dict(os.environ, PYTHONIOENCODING="utf-8", NO_COLOR="1")
-    try:
-        proc = subprocess.run(argv, input=prompt, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", cwd=ROOT, timeout=ctx.timeout, env=env)
-    except subprocess.TimeoutExpired as exc:
-        raise StageError(f"{AI_LABEL[key]} {label}: {ctx.timeout}초 안에 끝나지 않았다") from exc
-    except OSError as exc:
-        raise StageError(f"{AI_LABEL[key]} 실행 실패: {exc}") from exc
+    attempt = 0
+    waited_total = 0.0
+    while True:
+        attempt += 1
+        try:
+            proc = subprocess.run(argv, input=prompt, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", cwd=ROOT, timeout=ctx.timeout, env=env)
+        except subprocess.TimeoutExpired as exc:
+            raise StageError(f"{AI_LABEL[key]} {label}: {ctx.timeout}초 안에 끝나지 않았다") from exc
+        except OSError as exc:
+            raise StageError(f"{AI_LABEL[key]} 실행 실패: {exc}") from exc
+
+        combined = (proc.stderr or "") + (proc.stdout or "")
+        retryable = (proc.returncode != 0 and QUOTA_PATTERN.search(combined)
+                    and attempt < MAX_QUOTA_ATTEMPTS and waited_total < MAX_QUOTA_WAIT_TOTAL)
+        if not retryable:
+            break
+        wait = _extract_retry_seconds(combined)
+        wait = (wait + QUOTA_WAIT_MARGIN) if wait is not None else DEFAULT_QUOTA_BACKOFF[
+            min(attempt - 1, len(DEFAULT_QUOTA_BACKOFF) - 1)]
+        wait = max(1.0, min(wait, MAX_QUOTA_WAIT_TOTAL - waited_total))
+        print(f"      할당량/레이트리밋 감지 — {wait:.0f}초 대기 후 재시도 ({attempt}/{MAX_QUOTA_ATTEMPTS - 1})")
+        time.sleep(wait)
+        waited_total += wait
 
     text = proc.stdout or ""
     if out_file is not None and out_file.exists():
@@ -304,7 +350,8 @@ def call_ai(ctx: Ctx, key: str, prompt: str, *, write: bool, label: str) -> str:
 
     if proc.returncode != 0:
         tail = (proc.stderr or text).strip().splitlines()[-6:]
-        raise StageError(f"{AI_LABEL[key]} {label}: 종료 코드 {proc.returncode}\n      " + "\n      ".join(tail))
+        tried = f" ({attempt}회 시도 후 포기, 대기 {waited_total:.0f}초)" if attempt > 1 else ""
+        raise StageError(f"{AI_LABEL[key]} {label}: 종료 코드 {proc.returncode}{tried}\n      " + "\n      ".join(tail))
     return text
 
 

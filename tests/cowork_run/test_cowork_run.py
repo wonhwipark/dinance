@@ -437,6 +437,150 @@ class TestRepoChangedPaths(unittest.TestCase):
             cr.subprocess.run = saved
 
 
+class TestQuotaRetrySeconds(unittest.TestCase):
+    def test_retry_in_seconds(self):
+        self.assertEqual(cr._extract_retry_seconds("Please retry in 38.589854156s."), 38.589854156)
+
+    def test_retry_after_seconds(self):
+        self.assertEqual(cr._extract_retry_seconds("Suggested retry after 38s."), 38.0)
+
+    def test_no_match_returns_none(self):
+        self.assertIsNone(cr._extract_retry_seconds("아무 관련 없는 오류"))
+
+    def test_quota_pattern_matches_observed_messages(self):
+        for msg in ("status: 429", "RetryableQuotaError: ...", "Quota exceeded for metric",
+                    "rate limit exceeded", "rate-limit", "Too Many Requests"):
+            self.assertTrue(cr.QUOTA_PATTERN.search(msg), msg)
+
+    def test_quota_pattern_does_not_match_generic_error(self):
+        for msg in ("permission denied", "network unreachable", "file not found"):
+            self.assertFalse(cr.QUOTA_PATTERN.search(msg), msg)
+
+
+class TestCallAiQuotaRetry(unittest.TestCase):
+    """할당량 자동 대기. 재시도 중에는 실제로 잠들지 않도록 time.sleep 을 가짜로 바꾼다."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.saved_root = cr.ROOT
+        cr.ROOT = self.tmp
+        self.saved_build_argv = cr.build_argv
+        cr.build_argv = lambda key, write=False, out_file=None: ["dummy"]
+        self.saved_sleep = cr.time.sleep
+        self.sleeps = []
+        cr.time.sleep = lambda s: self.sleeps.append(s)
+
+    def tearDown(self):
+        cr.ROOT = self.saved_root
+        cr.build_argv = self.saved_build_argv
+        cr.time.sleep = self.saved_sleep
+
+    def ctx(self):
+        return cr.Ctx(dry=False, timeout=30, run_dir=self.tmp / ".cowork" / "runs" / "r1")
+
+    def fake_run(self, dummy_results, git_lines=()):
+        """dummy_results: 'dummy' argv 에 대해 순서대로 돌려줄 (returncode, stdout, stderr) 목록."""
+        calls = {"n": 0}
+
+        def fake(argv, **kw):
+            if argv == ["dummy"]:
+                rc, out, err = dummy_results[min(calls["n"], len(dummy_results) - 1)]
+                calls["n"] += 1
+                return type("R", (), {"returncode": rc, "stdout": out, "stderr": err})()
+            return type("R", (), {"returncode": 0, "stdout": "\n".join(git_lines), "stderr": ""})()
+        return fake, calls
+
+    def test_retries_on_429_then_succeeds(self):
+        fake, calls = self.fake_run([(1, "", "status: 429, retry in 5s"), (0, "DONE", "")])
+        saved = cr.subprocess.run
+        cr.subprocess.run = fake
+        try:
+            result = cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
+        finally:
+            cr.subprocess.run = saved
+        self.assertEqual(result, "DONE")
+        self.assertEqual(self.sleeps, [5.0 + cr.QUOTA_WAIT_MARGIN])
+
+    def test_uses_default_backoff_when_no_seconds_in_message(self):
+        fake, calls = self.fake_run([(1, "", "429 rate limit"), (0, "DONE", "")])
+        saved = cr.subprocess.run
+        cr.subprocess.run = fake
+        try:
+            cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
+        finally:
+            cr.subprocess.run = saved
+        self.assertEqual(self.sleeps, [cr.DEFAULT_QUOTA_BACKOFF[0]])
+
+    def test_non_quota_error_does_not_retry(self):
+        fake, calls = self.fake_run([(1, "", "permission denied"), (0, "DONE", "")])
+        saved = cr.subprocess.run
+        cr.subprocess.run = fake
+        try:
+            with self.assertRaises(cr.StageError):
+                cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
+        finally:
+            cr.subprocess.run = saved
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(calls["n"], 1)
+
+    def test_gives_up_after_max_attempts(self):
+        fake, calls = self.fake_run([(1, "", "429 rate limit")])      # 항상 실패
+        saved = cr.subprocess.run
+        cr.subprocess.run = fake
+        try:
+            with self.assertRaises(cr.StageError) as c:
+                cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
+        finally:
+            cr.subprocess.run = saved
+        self.assertEqual(calls["n"], cr.MAX_QUOTA_ATTEMPTS)
+        self.assertEqual(len(self.sleeps), cr.MAX_QUOTA_ATTEMPTS - 1)
+        self.assertIn("시도 후 포기", str(c.exception))
+
+    def test_leaked_write_on_first_attempt_is_still_caught_after_retry_succeeds(self):
+        """before 가 재시도 전체를 통틀어 한 번만 찍히는지 확인한다. 1차 시도(할당량 실패 전)에서
+        몰래 파일이 생기고 2차 시도가 성공해도, 전체로 보면 읽기 전용 호출이 저장소를 바꾼 것이다."""
+        n = {"i": 0}
+        saved = cr.subprocess.run
+
+        def fake(argv, **kw):
+            if argv == ["dummy"]:
+                n["i"] += 1
+                return (type("R", (), {"returncode": 1, "stdout": "", "stderr": "429 rate limit"})()
+                        if n["i"] == 1 else type("R", (), {"returncode": 0, "stdout": "DONE", "stderr": ""})())
+            # git status: 1차 시도 전에는 없고, 1차 시도(할당량으로 실패) 중 몰래 생겼다고 가정
+            lines = [] if n["i"] <= 1 else ["!! leaked.txt"]
+            return type("R", (), {"returncode": 0, "stdout": "\n".join(lines), "stderr": ""})()
+        cr.subprocess.run = fake
+        try:
+            with self.assertRaises(cr.StageError) as c:
+                cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
+        finally:
+            cr.subprocess.run = saved
+        self.assertIn("leaked.txt", str(c.exception))
+
+    def test_write_mode_also_retries_on_quota(self):
+        fake, calls = self.fake_run([(1, "", "429"), (0, "DONE", "")])
+        saved = cr.subprocess.run
+        cr.subprocess.run = fake
+        try:
+            result = cr.call_ai(self.ctx(), "gemini", "hi", write=True, label="t")
+        finally:
+            cr.subprocess.run = saved
+        self.assertEqual(result, "DONE")
+        self.assertEqual(calls["n"], 2)
+
+    def test_wait_capped_by_total_budget(self):
+        huge = cr.MAX_QUOTA_WAIT_TOTAL + 9999
+        fake, calls = self.fake_run([(1, "", f"429 retry in {huge}s"), (0, "DONE", "")])
+        saved = cr.subprocess.run
+        cr.subprocess.run = fake
+        try:
+            cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
+        finally:
+            cr.subprocess.run = saved
+        self.assertLessEqual(self.sleeps[0], cr.MAX_QUOTA_WAIT_TOTAL)
+
+
 class TestCallAiIntegrity(unittest.TestCase):
     """call_ai 가 읽기 전용 호출 전후로 저장소 변경을 실제로 잡아내는지, 그리고 쓰기 호출에서는
     검사를 건너뛰는지(의도된 변경이므로) 확인한다. 실제 CLI 를 부르지 않는다."""
@@ -515,13 +659,16 @@ class TestCallAiIntegrity(unittest.TestCase):
         self.assertEqual(calls["n"], 0)        # git status 자체를 부르지 않았다
 
     def test_integrity_violation_takes_priority_over_nonzero_exit(self):
-        """할당량 초과처럼 호출 자체가 실패해도, 그 전에 쓴 파일이 있으면 그 사실이 메시지에 드러나야 한다."""
+        """호출 자체가 실패해도, 그 전에 쓴 파일이 있으면 그 사실이 메시지에 드러나야 한다.
+
+        (할당량 계열 문구가 아닌 일반 실패로 둔다. 재시도 중 문제는 TestCallAiQuotaRetry 에서 따로 본다.)
+        """
         calls = {"n": 0}
         saved_run = cr.subprocess.run
 
         def fake(argv, **kw):
             if argv == ["dummy"]:
-                return type("R", (), {"returncode": 1, "stdout": "", "stderr": "quota exceeded"})()
+                return type("R", (), {"returncode": 1, "stdout": "", "stderr": "simulated process failure"})()
             calls["n"] += 1
             lines = [] if calls["n"] == 1 else ["!! leaked.txt"]
             return type("R", (), {"returncode": 0, "stdout": "\n".join(lines), "stderr": ""})()
