@@ -333,6 +333,34 @@ class TestSafety(unittest.TestCase):
         self.assertEqual(codex[codex.index("-s") + 1], "workspace-write")
         self.assertNotIn("danger-full-access", codex)
 
+    def with_gemini_help(self, text):
+        saved = dict(cr._probe_cache)
+        cr._probe_cache["gemini"] = {"path": "gemini", "missing": [], "help": text, "error": None}
+        self.addCleanup(lambda: (cr._probe_cache.clear(), cr._probe_cache.update(saved)))
+
+    def test_gemini_read_uses_plan_mode_and_trusts_folder(self):
+        self.with_gemini_help('--approval-mode choices: "default", "auto_edit", "yolo", "plan"  --skip-trust')
+        argv = cr.build_argv("gemini", write=False)
+        self.assertEqual(argv[argv.index("--approval-mode") + 1], "plan")
+        self.assertIn("--skip-trust", argv)
+        self.assertNotIn("auto_edit", argv)
+        self.assertNotIn("--yolo", argv)
+
+    def test_gemini_write_uses_auto_edit_not_yolo(self):
+        self.with_gemini_help('--approval-mode "auto_edit" "yolo" "plan" --yolo --skip-trust')
+        argv = cr.build_argv("gemini", write=True)
+        self.assertEqual(argv[argv.index("--approval-mode") + 1], "auto_edit")
+        self.assertNotIn("--yolo", argv)
+
+    def test_gemini_flags_only_when_help_lists_them(self):
+        self.with_gemini_help("--prompt only")
+        self.assertEqual(cr.build_argv("gemini", write=False)[1:], ["-p", "Follow the instructions given on stdin."])
+
+    def test_gemini_write_without_known_flag_raises(self):
+        self.with_gemini_help("--prompt only")
+        with self.assertRaises(cr.StageError):
+            cr.build_argv("gemini", write=True)
+
     def test_prompts_go_through_stdin_not_argv(self):
         for key in ("claude", "gpt"):
             argv = cr.build_argv(key, write=False)
@@ -354,6 +382,157 @@ class TestSafety(unittest.TestCase):
         p = cr.prompt_propose("gemini", [])
         self.assertIn("1/10", p)
         self.assertIn("지어내지 않는다", p)
+
+
+class TestRepoChangedPaths(unittest.TestCase):
+    """읽기 전용 호출의 보강 장치. Gemini 의 plan 모드가 비대화형에서 쓰기를 막지 못하는 것이
+    2026-12-12 에 실제로 관찰됐다(할당량 초과로 죽기 전에 write_file 이 먼저 성공). CLI 의 권한
+    모드를 신뢰하지 않고 git status 로 직접 확인한다."""
+
+    def fake_run(self, lines):
+        return lambda argv, **kw: type("R", (), {"returncode": 0, "stdout": "\n".join(lines), "stderr": ""})()
+
+    def test_detects_new_ignored_file(self):
+        """실제로 관찰된 경우: 읽기 전용 호출인데 .gitignore 에 있는 경로에 파일이 생긴다."""
+        saved = cr.subprocess.run
+        cr.subprocess.run = self.fake_run(["!! .cowork/runs/other/x.txt", "!! .cowork/runs/_smoke/hello.txt"])
+        try:
+            self.assertEqual(cr.repo_changed_paths(".cowork/runs/other/"),
+                             [".cowork/runs/_smoke/hello.txt"])
+        finally:
+            cr.subprocess.run = saved
+
+    def test_excludes_own_run_dir(self):
+        saved = cr.subprocess.run
+        cr.subprocess.run = self.fake_run(["?? .cowork/runs/20261212-abc/out.txt", "M  README.md"])
+        try:
+            self.assertEqual(cr.repo_changed_paths(".cowork/runs/20261212-abc/"), ["README.md"])
+        finally:
+            cr.subprocess.run = saved
+
+    def test_quoted_path_unquoted(self):
+        saved = cr.subprocess.run
+        cr.subprocess.run = self.fake_run(['?? "weird name.txt"'])
+        try:
+            self.assertEqual(cr.repo_changed_paths(None), ["weird name.txt"])
+        finally:
+            cr.subprocess.run = saved
+
+    def test_git_unavailable_returns_empty_not_raises(self):
+        saved = cr.subprocess.run
+        def boom(*a, **k):
+            raise OSError("git not found")
+        cr.subprocess.run = boom
+        try:
+            self.assertEqual(cr.repo_changed_paths(None), [])
+        finally:
+            cr.subprocess.run = saved
+
+    def test_nonzero_exit_treated_as_no_info(self):
+        saved = cr.subprocess.run
+        cr.subprocess.run = lambda argv, **kw: type("R", (), {"returncode": 128, "stdout": "!! x.txt", "stderr": ""})()
+        try:
+            self.assertEqual(cr.repo_changed_paths(None), [])
+        finally:
+            cr.subprocess.run = saved
+
+
+class TestCallAiIntegrity(unittest.TestCase):
+    """call_ai 가 읽기 전용 호출 전후로 저장소 변경을 실제로 잡아내는지, 그리고 쓰기 호출에서는
+    검사를 건너뛰는지(의도된 변경이므로) 확인한다. 실제 CLI 를 부르지 않는다."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.saved = {k: getattr(cr, "ROOT") for k in ("x",)}
+        self.saved_root, cr.ROOT = cr.ROOT, self.tmp
+        self.saved_build_argv, self.saved_probe = cr.build_argv, cr.probe
+        cr.build_argv = lambda key, write=False, out_file=None: ["dummy"]
+        self.calls = []
+
+    def tearDown(self):
+        cr.ROOT = self.saved_root
+        cr.build_argv = self.saved_build_argv
+
+    def run_with(self, status_lines, returncode=0, stdout="DONE", write=False):
+        saved_run = cr.subprocess.run
+
+        def fake(argv, **kw):
+            if argv == ["dummy"]:
+                return type("R", (), {"returncode": returncode, "stdout": stdout, "stderr": ""})()
+            return type("R", (), {"returncode": 0, "stdout": "\n".join(status_lines), "stderr": ""})()
+        cr.subprocess.run = fake
+        try:
+            ctx = cr.Ctx(dry=False, timeout=30, run_dir=self.tmp / ".cowork" / "runs" / "r1")
+            return cr.call_ai(ctx, "gemini", "hi", write=write, label="t")
+        finally:
+            cr.subprocess.run = saved_run
+
+    def test_unexpected_change_on_read_only_raises_even_if_exit_0(self):
+        """가장 중요한 경우: CLI 가 성공(0)을 보고해도 몰래 파일을 썼으면 잡아야 한다."""
+        calls = {"n": 0}
+        saved_run = cr.subprocess.run
+
+        def fake(argv, **kw):
+            if argv == ["dummy"]:
+                return type("R", (), {"returncode": 0, "stdout": "DONE", "stderr": ""})()
+            calls["n"] += 1
+            lines = [] if calls["n"] == 1 else ["!! sneaky.txt"]
+            return type("R", (), {"returncode": 0, "stdout": "\n".join(lines), "stderr": ""})()
+        cr.subprocess.run = fake
+        try:
+            ctx = cr.Ctx(dry=False, timeout=30, run_dir=self.tmp / ".cowork" / "runs" / "r1")
+            with self.assertRaises(cr.StageError) as c:
+                cr.call_ai(ctx, "gemini", "hi", write=False, label="t")
+            self.assertIn("sneaky.txt", str(c.exception))
+            self.assertIn("저장소가 바뀌었다", str(c.exception))
+        finally:
+            cr.subprocess.run = saved_run
+
+    def test_no_change_on_read_only_passes(self):
+        self.assertEqual(self.run_with([]), "DONE")
+
+    def test_own_run_dir_changes_do_not_trigger(self):
+        """오케스트레이터 자신의 로그 기록(run_dir 안)은 위반이 아니다."""
+        self.assertEqual(self.run_with(["?? .cowork/runs/r1/01_gemini_t.out.txt"]), "DONE")
+
+    def test_write_mode_skips_the_check_entirely(self):
+        """쓰기 단계는 변경이 당연하므로 git status 를 비교하지 않는다(호출 자체를 건너뜀)."""
+        calls = {"n": 0}
+        saved_run = cr.subprocess.run
+
+        def fake(argv, **kw):
+            if argv == ["dummy"]:
+                return type("R", (), {"returncode": 0, "stdout": "DONE", "stderr": ""})()
+            calls["n"] += 1
+            return type("R", (), {"returncode": 0, "stdout": "!! new.txt", "stderr": ""})()
+        cr.subprocess.run = fake
+        try:
+            ctx = cr.Ctx(dry=False, timeout=30, run_dir=self.tmp / ".cowork" / "runs" / "r1")
+            result = cr.call_ai(ctx, "gemini", "hi", write=True, label="t")
+        finally:
+            cr.subprocess.run = saved_run
+        self.assertEqual(result, "DONE")
+        self.assertEqual(calls["n"], 0)        # git status 자체를 부르지 않았다
+
+    def test_integrity_violation_takes_priority_over_nonzero_exit(self):
+        """할당량 초과처럼 호출 자체가 실패해도, 그 전에 쓴 파일이 있으면 그 사실이 메시지에 드러나야 한다."""
+        calls = {"n": 0}
+        saved_run = cr.subprocess.run
+
+        def fake(argv, **kw):
+            if argv == ["dummy"]:
+                return type("R", (), {"returncode": 1, "stdout": "", "stderr": "quota exceeded"})()
+            calls["n"] += 1
+            lines = [] if calls["n"] == 1 else ["!! leaked.txt"]
+            return type("R", (), {"returncode": 0, "stdout": "\n".join(lines), "stderr": ""})()
+        cr.subprocess.run = fake
+        try:
+            ctx = cr.Ctx(dry=False, timeout=30, run_dir=self.tmp / ".cowork" / "runs" / "r1")
+            with self.assertRaises(cr.StageError) as c:
+                cr.call_ai(ctx, "gemini", "hi", write=False, label="t")
+        finally:
+            cr.subprocess.run = saved_run
+        self.assertIn("leaked.txt", str(c.exception))     # 종료코드 메시지가 아니라 무결성 위반이 보고됨
 
 
 class TestCli(unittest.TestCase):

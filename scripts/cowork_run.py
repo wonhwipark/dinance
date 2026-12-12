@@ -190,6 +190,14 @@ def build_argv(key: str, *, write: bool, out_file: Path | None = None) -> list:
 
     # gemini — 이 PC 에 없어 플래그는 --help probe 결과에 맞춰 고른다
     argv = [path, "-p", "Follow the instructions given on stdin."]
+    if "--skip-trust" in probe(spec)["help"]:
+        # 폴더가 신뢰되지 않으면 gemini 가 승인 모드를 강제로 default 로 낮춰 쓰기 단계가 무력화된다.
+        # 전역 설정을 바꾸지 않고 이 호출에 한해 작업 폴더를 신뢰한다.
+        argv.append("--skip-trust")
+    if not write:
+        # 읽기 단계: 파일을 바꾸지 못하게 plan(읽기 전용) 모드를 명시한다. --help 에 있을 때만 쓴다.
+        if "plan" in probe(spec)["help"] and "--approval-mode" in probe(spec)["help"]:
+            argv += ["--approval-mode", "plan"]
     if write:
         info = probe(spec)
         flags = gemini_write_flags(info["help"])
@@ -216,8 +224,45 @@ class Ctx:
     counter: int = 0
 
 
+def _run_dir_rel(run_dir: Path) -> str | None:
+    try:
+        return run_dir.resolve().relative_to(ROOT).as_posix() + "/"
+    except ValueError:
+        return None
+
+
+def repo_changed_paths(exclude_rel: str | None) -> list[str]:
+    """`git status`(무시된 파일 포함)로 바뀐 경로를 본다. exclude_rel 아래는 보지 않는다.
+
+    읽기 전용 호출이 실제로 파일을 건드리지 않았는지 확인하는 보강 장치다. CLI 의 권한 모드가
+    비대화형에서 fail-open 일 수 있다는 것이 실제로 관찰됐다(아래 call_ai 의 주석 참고).
+    git 을 쓸 수 없으면 조용히 빈 목록을 돌려준다 — 이 검사는 주 방어선이 아니라 보강 장치다.
+    """
+    try:
+        r = subprocess.run(["git", "status", "--porcelain", "--ignored"], cwd=ROOT, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if r.returncode != 0:
+        return []
+    out = []
+    for line in r.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        path = line[3:].strip().strip('"')
+        if path and not (exclude_rel and path.startswith(exclude_rel)):
+            out.append(path)
+    return out
+
+
 def call_ai(ctx: Ctx, key: str, prompt: str, *, write: bool, label: str) -> str:
-    """AI 를 한 번 호출하고 응답 텍스트를 돌려준다. 로그는 .cowork/runs/ 에 남긴다."""
+    """AI 를 한 번 호출하고 응답 텍스트를 돌려준다. 로그는 .cowork/runs/ 에 남긴다.
+
+    읽기 전용 호출(write=False)은 호출 전후로 저장소에 변경이 없었는지 직접 확인한다.
+    Gemini 의 `--approval-mode plan` 이 비대화형(-p) 호출에서 쓰기를 막지 못하는 경우가
+    실제로 관찰됐다(2026-12-12, 할당량 초과로 죽기 전에 write_file 이 먼저 실행됨).
+    CLI 의 권한 모드를 신뢰하지 않고 결과로 직접 검증한다.
+    """
     ctx.counter += 1
     tag = f"{ctx.counter:02d}_{key}_{label}"
     out_file = ctx.run_dir / f"{tag}.last.txt" if key == "gpt" else None
@@ -231,6 +276,9 @@ def call_ai(ctx: Ctx, key: str, prompt: str, *, write: bool, label: str) -> str:
 
     ctx.run_dir.mkdir(parents=True, exist_ok=True)
     (ctx.run_dir / f"{tag}.prompt.txt").write_text(prompt, encoding="utf-8")
+    exclude = _run_dir_rel(ctx.run_dir)
+    before = repo_changed_paths(exclude) if not write else None
+
     env = dict(os.environ, PYTHONIOENCODING="utf-8", NO_COLOR="1")
     try:
         proc = subprocess.run(argv, input=prompt, capture_output=True, text=True, encoding="utf-8",
@@ -245,6 +293,14 @@ def call_ai(ctx: Ctx, key: str, prompt: str, *, write: bool, label: str) -> str:
         text = out_file.read_text(encoding="utf-8", errors="replace")
     (ctx.run_dir / f"{tag}.out.txt").write_text(text, encoding="utf-8")
     (ctx.run_dir / f"{tag}.err.txt").write_text(proc.stderr or "", encoding="utf-8")
+
+    if before is not None:
+        unexpected = [p for p in repo_changed_paths(exclude) if p not in before]
+        if unexpected:
+            shown = ", ".join(unexpected[:10]) + (f" 외 {len(unexpected) - 10}건" if len(unexpected) > 10 else "")
+            raise StageError(
+                f"{AI_LABEL[key]} {label}: 읽기 전용 호출인데 저장소가 바뀌었다(권한 모드가 막지 못함) — {shown}\n"
+                f"      파일을 지우지 않았다. 직접 확인 후 정리하세요.")
 
     if proc.returncode != 0:
         tail = (proc.stderr or text).strip().splitlines()[-6:]
@@ -1018,7 +1074,9 @@ def cmd_check() -> int:
             if key == "gemini":
                 extra = f"   쓰기 플래그: {gemini_write_flags(info['help']) or '못 찾음'}"
             print(f"  ✓ {AI_LABEL[key]:<12} {info['path']}{extra}")
-    print("\n  참고: Gemini 플래그는 이 PC 에서 미검증이다. 설치 후 이 점검이 실제 --help 로 확인한다." if not CLIS["gemini"].verified else "")
+    if probe(CLIS["gemini"])["path"] is None:
+        print("\n  참고: Gemini 플래그는 이 PC 에서 미검증이다. 설치 후 이 점검이 실제 --help 로 확인한다.")
+    print("\n  이 점검은 설치와 플래그 존재만 본다. 로그인·실제 응답은 확인하지 않는다.")
     return 0 if bad == 0 else EXIT_USAGE
 
 
