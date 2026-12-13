@@ -1,6 +1,6 @@
 # BOARD — 진행 상태
 
-마지막 갱신: 2026-12-11
+마지막 갱신: 2026-12-13
 
 항목을 옮길 때마다 이 파일을 고친다. 단계 이동에는 **게이트 통과**가 필요하다(`AGENTS.md` 6절).
 항목 ID는 `DIN-###` 형식으로 순번을 올린다.
@@ -49,6 +49,7 @@
 | ID | 아이템 | 상태 | 멈춘 단계 | 멈춘 날 | 재개 조건 | 기록 |
 |---|---|---|---|---|---|---|
 | **DIN-002** | 뷰티 셀러 숏폼 대본·과대광고 점검·자막/TTS 코파일럿 (`beauty-shorts-service`) | **Paused (Red-team Blocked)** | Proposal & Review | 2026-12-11 | (1) 현재 지출·지불 의사를 출처 있는 금액으로 확인 (2) 수작업 서비스로 결제 2건 이상 (3) 심의 결과의 법적 책임 구조를 전문가에게 확인 | [D-005](DECISIONS.md), `research/` · `proposals/` · `marketing/` `beauty-shorts-service/` |
+| **DIN-003** | 영수증·명세서 → 표준 엑셀 일괄 변환 코파일럿 (`receipt-excel-copilot`) | **Paused (Red-team Blocked)** | Proposal & Review | 2026-12-13 | (1) 가격 비교 출처(경리나라 등) 재접속·재확인 (2) 수작업 결제 2건 + 유료 고객 본인이 월 19만 원 이상 대체 지출을 직접 증언 (3) 개인정보(카드번호 등) 처리 요건 전문가 확인 (4) 페이히어 'AI 지출장부' 등 직접 경쟁사 대비 차별점 재검토 | [D-006](DECISIONS.md), `research/` · `proposals/` · `marketing/` `receipt-excel-copilot/` |
 
 ---
 
