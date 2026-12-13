@@ -56,6 +56,36 @@ class TestPickJson(unittest.TestCase):
             cr.pick_json('{"slug": "x", "n": ')
 
 
+class TestLoadEnvFile(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def test_missing_file_returns_empty(self):
+        self.assertEqual(cr.load_env_file(self.tmp / "nope.env"), {})
+
+    def test_parses_pairs_skips_comments_and_blanks(self):
+        p = self.tmp / ".env"
+        p.write_text("# 주석\nGEMINI_API_KEY=abc123\n\nDRY_RUN=true\n", encoding="utf-8")
+        self.assertEqual(cr.load_env_file(p), {"GEMINI_API_KEY": "abc123", "DRY_RUN": "true"})
+
+    def test_strips_matching_quotes(self):
+        p = self.tmp / ".env"
+        p.write_text('KEY1="quoted"\nKEY2=\'single\'\nKEY3=bare\n', encoding="utf-8")
+        self.assertEqual(cr.load_env_file(p), {"KEY1": "quoted", "KEY2": "single", "KEY3": "bare"})
+
+    def test_lines_without_equals_are_skipped(self):
+        p = self.tmp / ".env"
+        p.write_text("not a kv line\nOK=1\n", encoding="utf-8")
+        self.assertEqual(cr.load_env_file(p), {"OK": "1"})
+
+    def test_utf8_bom_does_not_leak_into_first_key(self):
+        """2026-12-13: PowerShell `Set-Content -Encoding utf8` 가 BOM을 붙여 썼더니
+        첫 키가 "\\ufeffGEMINI_API_KEY" 로 파싱돼 실제 조회(`GEMINI_API_KEY`)에서 못 찾았다."""
+        p = self.tmp / ".env"
+        p.write_bytes(b"\xef\xbb\xbfGEMINI_API_KEY=abc123\nOTHER=1\n")
+        self.assertEqual(cr.load_env_file(p), {"GEMINI_API_KEY": "abc123", "OTHER": "1"})
+
+
 class TestSlug(unittest.TestCase):
     def test_normalizes(self):
         self.assertEqual(cr.normalize_slug("AI Resume_Review!"), "ai-resume-review")
@@ -638,6 +668,46 @@ class TestCallAiQuotaRetry(unittest.TestCase):
         self.fake_ai([(1, "", f"429 retry in {huge}s"), (0, "DONE", "")])
         cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
         self.assertLessEqual(self.sleeps[0], cr.MAX_QUOTA_WAIT_TOTAL)
+
+    def test_dotenv_fills_subprocess_env_when_os_environ_lacks_key(self):
+        """2026-12-13 Gemini 멈춤 진단: GEMINI_API_KEY 가 Windows 사용자 환경변수로만 등록돼
+        있어 이 프로세스의 os.environ 에는 없었다 — .env 가 그 기본값을 채워야 한다."""
+        (self.tmp / ".env").write_text("GEMINI_API_KEY=from-dotenv\n", encoding="utf-8")
+        seen_env = {}
+
+        def fake(argv, prompt, timeout, env):
+            seen_env.update(env)
+            return cr._ProcResult(0, "DONE", "")
+        cr._run_with_hard_timeout = fake
+
+        key_was_set = "GEMINI_API_KEY" in cr.os.environ
+        saved = cr.os.environ.pop("GEMINI_API_KEY", None)
+        try:
+            cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
+            self.assertEqual(seen_env.get("GEMINI_API_KEY"), "from-dotenv")
+        finally:
+            if key_was_set:
+                cr.os.environ["GEMINI_API_KEY"] = saved
+
+    def test_real_os_environ_overrides_dotenv_default(self):
+        (self.tmp / ".env").write_text("GEMINI_API_KEY=from-dotenv\n", encoding="utf-8")
+        seen_env = {}
+
+        def fake(argv, prompt, timeout, env):
+            seen_env.update(env)
+            return cr._ProcResult(0, "DONE", "")
+        cr._run_with_hard_timeout = fake
+
+        saved = cr.os.environ.get("GEMINI_API_KEY")
+        cr.os.environ["GEMINI_API_KEY"] = "from-real-env"
+        try:
+            cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
+            self.assertEqual(seen_env.get("GEMINI_API_KEY"), "from-real-env")
+        finally:
+            if saved is None:
+                del cr.os.environ["GEMINI_API_KEY"]
+            else:
+                cr.os.environ["GEMINI_API_KEY"] = saved
 
 
 class TestCallAiIntegrity(unittest.TestCase):

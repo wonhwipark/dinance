@@ -61,6 +61,44 @@ SECRET_PATTERNS = [
     re.compile(r"AKIA[0-9A-Z]{16}"),
 ]
 
+
+def load_env_file(path: Path) -> dict:
+    """`.env` 파일을 읽어 KEY=VALUE 쌍만 파싱한다. 파일이 없으면 빈 dict.
+
+    python-dotenv 를 쓰지 않는다(표준 라이브러리만 쓴다는 설계 원칙). 주석(#)과 빈 줄은 건너뛰고,
+    값을 감싼 단일/이중 인용부호만 벗긴다. 이 결과는 `os.environ` 을 덮어쓰지 않는 **기본값**으로만
+    쓴다 — 실제로 설정된 환경변수가 항상 우선한다.
+
+    이 로더가 필요한 이유(2026-12-13 진단): Gemini CLI 는 `~/.gemini/settings.json` 에서
+    `gemini-api-key` 인증을 선택하고 있었지만, `GEMINI_API_KEY` 는 Windows **사용자** 환경변수로만
+    등록돼 있었다. 이 저장소를 다루는 긴 수명의 프로세스(터미널·에디터·이 오케스트레이터를 띄운
+    셸)는 그 변수가 등록되기 전에 이미 시작돼 있어서 `os.environ` 에 전혀 들어있지 않았다. 그 결과
+    Gemini 호출마다 인증이 비는 상태로 나갔고, 인증 없는 상태에서 CLI 가 보이는 동작이 들쭉날쭉해서
+    (어떤 호출은 빠르게 레이트리밋 오류를 내고, 어떤 호출은 아무 출력도 없이 수십 분~수 시간을
+    조용히 멈췄다) 1~3시간 멈춤의 실제 근본 원인이었다. `.env` 를 직접 읽어 주입하면 이 프로세스가
+    언제 시작됐는지와 무관하게 매 호출에 유효한 키가 들어간다.
+    """
+    out: dict = {}
+    try:
+        # utf-8-sig: 윈도 도구(PowerShell Set-Content -Encoding utf8 등)가 자주 붙이는 BOM을
+        # 첫 줄의 키 이름에 섞여 들어가지 않게 벗긴다. BOM이 없는 파일도 그대로 읽힌다.
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return out
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key:
+            out[key] = value
+    return out
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # CLI 정의와 probe
 # ──────────────────────────────────────────────────────────────────────────────
@@ -353,7 +391,8 @@ def call_ai(ctx: Ctx, key: str, prompt: str, *, write: bool, label: str) -> str:
     # 직전에 몰래 쓰인 파일이 "이전 시도의 before"에 이미 포함돼 다음 시도에서는 안 잡힌다.
     before = repo_changed_paths(exclude) if not write else None
 
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", NO_COLOR="1")
+    dotenv_defaults = load_env_file(ROOT / ".env")
+    env = dict(dotenv_defaults, **os.environ, PYTHONIOENCODING="utf-8", NO_COLOR="1")
     attempt = 0
     waited_total = 0.0
     while True:
