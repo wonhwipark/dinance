@@ -251,6 +251,51 @@ def _extract_retry_seconds(text: str) -> float | None:
     return None
 
 
+@dataclass
+class _ProcResult:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def _kill_process_tree(pid: int) -> None:
+    """프로세스와 그 자식 전체를 강제 종료한다.
+
+    Windows 에서 `subprocess.run(timeout=...)`은 직접 자식(예: node.exe 래퍼)만 죽인다.
+    그 자식이 또 자식(예: 실제 작업하는 node)을 띄워 같은 출력 파이프를 붙들고 있으면,
+    직접 자식이 죽어도 파이프가 안 닫혀 부모의 읽기 대기가 끝나지 않는다. 2026-12-12~13 에
+    Gemini CLI(gemini.CMD → node → node) 호출에서 실제로 1~3시간째 멈춘 손자 프로세스로
+    관찰됐다(제 30분 타임아웃도 이 때문에 효과가 없었다). `taskkill /T`로 트리 전체를 끊는다.
+    """
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, text=True,
+                       timeout=15)
+    else:
+        try:                                    # 다른 OS 에서는 검증하지 않았다. 최선을 다할 뿐이다.
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+
+def _run_with_hard_timeout(argv: list[str], prompt: str, timeout: float, env: dict) -> _ProcResult:
+    """subprocess.run(timeout=...) 과 같은 인터페이스지만, 시간 초과 시 프로세스 **트리 전체**를 끊는다."""
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace", cwd=ROOT, env=env)
+    except OSError:
+        raise
+    try:
+        out, err = proc.communicate(input=prompt, timeout=timeout)
+        return _ProcResult(proc.returncode, out or "", err or "")
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc.pid)
+        try:
+            out, err = proc.communicate(timeout=10)       # 트리를 끊었으니 파이프가 곧 닫혀야 한다
+        except subprocess.TimeoutExpired:
+            out, err = "", "(프로세스 트리는 강제 종료했으나 출력 회수에 실패했다)"
+        raise subprocess.TimeoutExpired(argv, timeout, output=out, stderr=err)
+
+
 def _run_dir_rel(run_dir: Path) -> str | None:
     try:
         return run_dir.resolve().relative_to(ROOT).as_posix() + "/"
@@ -314,10 +359,10 @@ def call_ai(ctx: Ctx, key: str, prompt: str, *, write: bool, label: str) -> str:
     while True:
         attempt += 1
         try:
-            proc = subprocess.run(argv, input=prompt, capture_output=True, text=True, encoding="utf-8",
-                                  errors="replace", cwd=ROOT, timeout=ctx.timeout, env=env)
+            proc = _run_with_hard_timeout(argv, prompt, ctx.timeout, env)
         except subprocess.TimeoutExpired as exc:
-            raise StageError(f"{AI_LABEL[key]} {label}: {ctx.timeout}초 안에 끝나지 않았다") from exc
+            raise StageError(f"{AI_LABEL[key]} {label}: {ctx.timeout}초 안에 끝나지 않아 "
+                             f"프로세스 트리를 강제 종료했다") from exc
         except OSError as exc:
             raise StageError(f"{AI_LABEL[key]} 실행 실패: {exc}") from exc
 

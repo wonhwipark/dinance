@@ -6,7 +6,11 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
+import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -437,6 +441,79 @@ class TestRepoChangedPaths(unittest.TestCase):
             cr.subprocess.run = saved
 
 
+class TestHardTimeout(unittest.TestCase):
+    """프로세스 트리 강제 종료. Windows 에서 gemini.CMD -> node -> node 처럼 여러 겹인 CLI 가
+    타임아웃나면, 손자 프로세스가 같은 출력 파이프를 붙든 채 살아남아 부모의 읽기 대기가
+    끝나지 않는 것이 2026-12-12~13 에 실제로 관찰됐다(1~3시간 멈춤). 실제 OS 프로세스로도
+    확인했다(별도 스모크 테스트, 부모+손자 모두 taskkill /T 로 종료됨)."""
+
+    def test_normal_call_returns_without_touching_kill(self):
+        killed = []
+        saved = cr._kill_process_tree
+        cr._kill_process_tree = lambda pid: killed.append(pid)
+        try:
+            r = cr._run_with_hard_timeout([sys.executable, "-I", "-c", "print('hi')"], "", 10, {})
+        finally:
+            cr._kill_process_tree = saved
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("hi", r.stdout)
+        self.assertEqual(killed, [])
+
+    def test_timeout_triggers_tree_kill_not_just_proc_kill(self):
+        """시간을 넘기면 proc.kill() 이 아니라 _kill_process_tree 가 불려야 한다(손자까지 잡으려면)."""
+        killed = []
+        saved = cr._kill_process_tree
+        cr._kill_process_tree = lambda pid: killed.append(pid)
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                cr._run_with_hard_timeout([sys.executable, "-I", "-c", "import time; time.sleep(30)"],
+                                          "", 0.3, {})
+        finally:
+            cr._kill_process_tree = saved
+        self.assertEqual(len(killed), 1)
+
+    def test_partial_output_before_timeout_is_preserved(self):
+        saved = cr._kill_process_tree
+        cr._kill_process_tree = lambda pid: None       # 가짜로 둔다. 실제 종료는 안 하지만 self-exiting 스크립트라 안전
+        code = "import time,sys; print('partial', flush=True); time.sleep(0.5)"
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired) as c:
+                cr._run_with_hard_timeout([sys.executable, "-I", "-c", code], "", 0.1, {})
+        finally:
+            cr._kill_process_tree = saved
+        self.assertIn("partial", c.exception.output or "")
+
+    def test_real_grandchild_process_tree_is_fully_killed(self):
+        """실제 OS 프로세스 시험. API 호출 없음. 부모가 손자를 띄우고 같은 stdout 을 물려주는
+        구조(gemini.CMD -> node -> node 를 흉내)에서, 타임아웃 후 부모+손자가 모두 사라지는지 본다."""
+        tmp = Path(tempfile.mkdtemp())
+        leaf = tmp / "leaf.py"
+        leaf.write_text("import time\nprint('grandchild alive', flush=True)\ntime.sleep(60)\n",
+                        encoding="utf-8")
+        parent = tmp / "parent.py"
+        parent.write_text(
+            "import subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-I', {str(leaf)!r}], stdout=sys.stdout, stderr=sys.stderr)\n"
+            "print('parent alive', p.pid, flush=True)\n"
+            "time.sleep(60)\n", encoding="utf-8")
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired) as c:
+                cr._run_with_hard_timeout([sys.executable, "-I", str(parent)], "", 2.0, {})
+            self.assertIn("parent alive", c.exception.output or "")
+            self.assertIn("grandchild alive", c.exception.output or "")
+            time.sleep(1.5)                     # taskkill 이 끝날 시간을 준다
+            # Name='python.exe' 로 좁힌다. 안 좁히면 이 확인 명령 자신의 powershell.exe 가
+            # -Command 문자열 안에 tmp.name 을 그대로 담고 있어 스스로를 잡아버린다.
+            left = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "@(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object "
+                 f"{{$_.CommandLine -like '*{tmp.name}*'}}).Count"],   # @() 로 배열 강제: 0건이면 빈 줄 대신 '0'
+                capture_output=True, text=True, timeout=20).stdout.strip()
+            self.assertEqual(left, "0", "손자 또는 부모 프로세스가 남아 있다")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestQuotaRetrySeconds(unittest.TestCase):
     def test_retry_in_seconds(self):
         self.assertEqual(cr._extract_retry_seconds("Please retry in 38.589854156s."), 38.589854156)
@@ -458,7 +535,12 @@ class TestQuotaRetrySeconds(unittest.TestCase):
 
 
 class TestCallAiQuotaRetry(unittest.TestCase):
-    """할당량 자동 대기. 재시도 중에는 실제로 잠들지 않도록 time.sleep 을 가짜로 바꾼다."""
+    """할당량 자동 대기. 재시도 중에는 실제로 잠들지 않도록 time.sleep 을 가짜로 바꾼다.
+
+    call_ai 의 실제 프로세스 호출은 _run_with_hard_timeout 하나를 거친다(프로세스 트리 강제
+    종료가 필요해 subprocess.run 직접 호출에서 바꿨다). 그래서 AI 호출은 _run_with_hard_timeout 을,
+    repo_changed_paths 가 쓰는 git status 호출은 그대로 subprocess.run 을 가짜로 바꾼다.
+    """
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -469,69 +551,57 @@ class TestCallAiQuotaRetry(unittest.TestCase):
         self.saved_sleep = cr.time.sleep
         self.sleeps = []
         cr.time.sleep = lambda s: self.sleeps.append(s)
+        self.saved_hard_timeout = cr._run_with_hard_timeout
+        self.saved_subprocess_run = cr.subprocess.run
+        cr.subprocess.run = lambda argv, **kw: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     def tearDown(self):
         cr.ROOT = self.saved_root
         cr.build_argv = self.saved_build_argv
         cr.time.sleep = self.saved_sleep
+        cr._run_with_hard_timeout = self.saved_hard_timeout
+        cr.subprocess.run = self.saved_subprocess_run
 
     def ctx(self):
         return cr.Ctx(dry=False, timeout=30, run_dir=self.tmp / ".cowork" / "runs" / "r1")
 
-    def fake_run(self, dummy_results, git_lines=()):
-        """dummy_results: 'dummy' argv 에 대해 순서대로 돌려줄 (returncode, stdout, stderr) 목록."""
+    def fake_ai(self, results):
+        """results: 순서대로 돌려줄 (returncode, stdout, stderr) 목록. 마지막 값을 그 뒤로도 반복한다."""
         calls = {"n": 0}
 
-        def fake(argv, **kw):
-            if argv == ["dummy"]:
-                rc, out, err = dummy_results[min(calls["n"], len(dummy_results) - 1)]
-                calls["n"] += 1
-                return type("R", (), {"returncode": rc, "stdout": out, "stderr": err})()
-            return type("R", (), {"returncode": 0, "stdout": "\n".join(git_lines), "stderr": ""})()
-        return fake, calls
+        def fake(argv, prompt, timeout, env):
+            rc, out, err = results[min(calls["n"], len(results) - 1)]
+            calls["n"] += 1
+            return cr._ProcResult(rc, out, err)
+        cr._run_with_hard_timeout = fake
+        return calls
+
+    def set_git_lines(self, lines):
+        cr.subprocess.run = lambda argv, **kw: type(
+            "R", (), {"returncode": 0, "stdout": "\n".join(lines), "stderr": ""})()
 
     def test_retries_on_429_then_succeeds(self):
-        fake, calls = self.fake_run([(1, "", "status: 429, retry in 5s"), (0, "DONE", "")])
-        saved = cr.subprocess.run
-        cr.subprocess.run = fake
-        try:
-            result = cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
-        finally:
-            cr.subprocess.run = saved
+        self.fake_ai([(1, "", "status: 429, retry in 5s"), (0, "DONE", "")])
+        result = cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
         self.assertEqual(result, "DONE")
         self.assertEqual(self.sleeps, [5.0 + cr.QUOTA_WAIT_MARGIN])
 
     def test_uses_default_backoff_when_no_seconds_in_message(self):
-        fake, calls = self.fake_run([(1, "", "429 rate limit"), (0, "DONE", "")])
-        saved = cr.subprocess.run
-        cr.subprocess.run = fake
-        try:
-            cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
-        finally:
-            cr.subprocess.run = saved
+        self.fake_ai([(1, "", "429 rate limit"), (0, "DONE", "")])
+        cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
         self.assertEqual(self.sleeps, [cr.DEFAULT_QUOTA_BACKOFF[0]])
 
     def test_non_quota_error_does_not_retry(self):
-        fake, calls = self.fake_run([(1, "", "permission denied"), (0, "DONE", "")])
-        saved = cr.subprocess.run
-        cr.subprocess.run = fake
-        try:
-            with self.assertRaises(cr.StageError):
-                cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
-        finally:
-            cr.subprocess.run = saved
+        calls = self.fake_ai([(1, "", "permission denied"), (0, "DONE", "")])
+        with self.assertRaises(cr.StageError):
+            cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
         self.assertEqual(self.sleeps, [])
         self.assertEqual(calls["n"], 1)
 
     def test_gives_up_after_max_attempts(self):
-        fake, calls = self.fake_run([(1, "", "429 rate limit")])      # 항상 실패
-        saved = cr.subprocess.run
-        cr.subprocess.run = fake
-        try:
-            with self.assertRaises(cr.StageError) as c:
-                cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
-        finally:
-            cr.subprocess.run = saved
+        calls = self.fake_ai([(1, "", "429 rate limit")])      # 항상 실패
+        with self.assertRaises(cr.StageError) as c:
+            cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
         self.assertEqual(calls["n"], cr.MAX_QUOTA_ATTEMPTS)
         self.assertEqual(len(self.sleeps), cr.MAX_QUOTA_ATTEMPTS - 1)
         self.assertIn("시도 후 포기", str(c.exception))
@@ -540,97 +610,80 @@ class TestCallAiQuotaRetry(unittest.TestCase):
         """before 가 재시도 전체를 통틀어 한 번만 찍히는지 확인한다. 1차 시도(할당량 실패 전)에서
         몰래 파일이 생기고 2차 시도가 성공해도, 전체로 보면 읽기 전용 호출이 저장소를 바꾼 것이다."""
         n = {"i": 0}
-        saved = cr.subprocess.run
 
-        def fake(argv, **kw):
-            if argv == ["dummy"]:
-                n["i"] += 1
-                return (type("R", (), {"returncode": 1, "stdout": "", "stderr": "429 rate limit"})()
-                        if n["i"] == 1 else type("R", (), {"returncode": 0, "stdout": "DONE", "stderr": ""})())
-            # git status: 1차 시도 전에는 없고, 1차 시도(할당량으로 실패) 중 몰래 생겼다고 가정
+        def fake(argv, prompt, timeout, env):
+            n["i"] += 1
+            return (cr._ProcResult(1, "", "429 rate limit") if n["i"] == 1
+                    else cr._ProcResult(0, "DONE", ""))
+        cr._run_with_hard_timeout = fake
+
+        def git_fake(argv, **kw):
+            # 1차 시도 전에는 없고, 1차 시도(할당량으로 실패) 중 몰래 생겼다고 가정
             lines = [] if n["i"] <= 1 else ["!! leaked.txt"]
             return type("R", (), {"returncode": 0, "stdout": "\n".join(lines), "stderr": ""})()
-        cr.subprocess.run = fake
-        try:
-            with self.assertRaises(cr.StageError) as c:
-                cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
-        finally:
-            cr.subprocess.run = saved
+        cr.subprocess.run = git_fake
+
+        with self.assertRaises(cr.StageError) as c:
+            cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
         self.assertIn("leaked.txt", str(c.exception))
 
     def test_write_mode_also_retries_on_quota(self):
-        fake, calls = self.fake_run([(1, "", "429"), (0, "DONE", "")])
-        saved = cr.subprocess.run
-        cr.subprocess.run = fake
-        try:
-            result = cr.call_ai(self.ctx(), "gemini", "hi", write=True, label="t")
-        finally:
-            cr.subprocess.run = saved
+        calls = self.fake_ai([(1, "", "429"), (0, "DONE", "")])
+        result = cr.call_ai(self.ctx(), "gemini", "hi", write=True, label="t")
         self.assertEqual(result, "DONE")
         self.assertEqual(calls["n"], 2)
 
     def test_wait_capped_by_total_budget(self):
         huge = cr.MAX_QUOTA_WAIT_TOTAL + 9999
-        fake, calls = self.fake_run([(1, "", f"429 retry in {huge}s"), (0, "DONE", "")])
-        saved = cr.subprocess.run
-        cr.subprocess.run = fake
-        try:
-            cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
-        finally:
-            cr.subprocess.run = saved
+        self.fake_ai([(1, "", f"429 retry in {huge}s"), (0, "DONE", "")])
+        cr.call_ai(self.ctx(), "gemini", "hi", write=False, label="t")
         self.assertLessEqual(self.sleeps[0], cr.MAX_QUOTA_WAIT_TOTAL)
 
 
 class TestCallAiIntegrity(unittest.TestCase):
     """call_ai 가 읽기 전용 호출 전후로 저장소 변경을 실제로 잡아내는지, 그리고 쓰기 호출에서는
-    검사를 건너뛰는지(의도된 변경이므로) 확인한다. 실제 CLI 를 부르지 않는다."""
+    검사를 건너뛰는지(의도된 변경이므로) 확인한다. 실제 CLI 를 부르지 않는다.
+
+    AI 호출은 _run_with_hard_timeout 을, repo_changed_paths 의 git status 호출은
+    subprocess.run 을 가짜로 바꾼다(TestCallAiQuotaRetry 와 같은 이유)."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
-        self.saved = {k: getattr(cr, "ROOT") for k in ("x",)}
         self.saved_root, cr.ROOT = cr.ROOT, self.tmp
-        self.saved_build_argv, self.saved_probe = cr.build_argv, cr.probe
+        self.saved_build_argv = cr.build_argv
         cr.build_argv = lambda key, write=False, out_file=None: ["dummy"]
-        self.calls = []
+        self.saved_hard_timeout = cr._run_with_hard_timeout
+        self.saved_subprocess_run = cr.subprocess.run
 
     def tearDown(self):
         cr.ROOT = self.saved_root
         cr.build_argv = self.saved_build_argv
+        cr._run_with_hard_timeout = self.saved_hard_timeout
+        cr.subprocess.run = self.saved_subprocess_run
 
     def run_with(self, status_lines, returncode=0, stdout="DONE", write=False):
-        saved_run = cr.subprocess.run
-
-        def fake(argv, **kw):
-            if argv == ["dummy"]:
-                return type("R", (), {"returncode": returncode, "stdout": stdout, "stderr": ""})()
-            return type("R", (), {"returncode": 0, "stdout": "\n".join(status_lines), "stderr": ""})()
-        cr.subprocess.run = fake
-        try:
-            ctx = cr.Ctx(dry=False, timeout=30, run_dir=self.tmp / ".cowork" / "runs" / "r1")
-            return cr.call_ai(ctx, "gemini", "hi", write=write, label="t")
-        finally:
-            cr.subprocess.run = saved_run
+        cr._run_with_hard_timeout = lambda argv, prompt, timeout, env: cr._ProcResult(returncode, stdout, "")
+        cr.subprocess.run = lambda argv, **kw: type(
+            "R", (), {"returncode": 0, "stdout": "\n".join(status_lines), "stderr": ""})()
+        ctx = cr.Ctx(dry=False, timeout=30, run_dir=self.tmp / ".cowork" / "runs" / "r1")
+        return cr.call_ai(ctx, "gemini", "hi", write=write, label="t")
 
     def test_unexpected_change_on_read_only_raises_even_if_exit_0(self):
         """가장 중요한 경우: CLI 가 성공(0)을 보고해도 몰래 파일을 썼으면 잡아야 한다."""
         calls = {"n": 0}
-        saved_run = cr.subprocess.run
+        cr._run_with_hard_timeout = lambda argv, prompt, timeout, env: cr._ProcResult(0, "DONE", "")
 
-        def fake(argv, **kw):
-            if argv == ["dummy"]:
-                return type("R", (), {"returncode": 0, "stdout": "DONE", "stderr": ""})()
+        def git_fake(argv, **kw):
             calls["n"] += 1
             lines = [] if calls["n"] == 1 else ["!! sneaky.txt"]
             return type("R", (), {"returncode": 0, "stdout": "\n".join(lines), "stderr": ""})()
-        cr.subprocess.run = fake
-        try:
-            ctx = cr.Ctx(dry=False, timeout=30, run_dir=self.tmp / ".cowork" / "runs" / "r1")
-            with self.assertRaises(cr.StageError) as c:
-                cr.call_ai(ctx, "gemini", "hi", write=False, label="t")
-            self.assertIn("sneaky.txt", str(c.exception))
-            self.assertIn("저장소가 바뀌었다", str(c.exception))
-        finally:
-            cr.subprocess.run = saved_run
+        cr.subprocess.run = git_fake
+
+        ctx = cr.Ctx(dry=False, timeout=30, run_dir=self.tmp / ".cowork" / "runs" / "r1")
+        with self.assertRaises(cr.StageError) as c:
+            cr.call_ai(ctx, "gemini", "hi", write=False, label="t")
+        self.assertIn("sneaky.txt", str(c.exception))
+        self.assertIn("저장소가 바뀌었다", str(c.exception))
 
     def test_no_change_on_read_only_passes(self):
         self.assertEqual(self.run_with([]), "DONE")
@@ -642,19 +695,15 @@ class TestCallAiIntegrity(unittest.TestCase):
     def test_write_mode_skips_the_check_entirely(self):
         """쓰기 단계는 변경이 당연하므로 git status 를 비교하지 않는다(호출 자체를 건너뜀)."""
         calls = {"n": 0}
-        saved_run = cr.subprocess.run
+        cr._run_with_hard_timeout = lambda argv, prompt, timeout, env: cr._ProcResult(0, "DONE", "")
 
-        def fake(argv, **kw):
-            if argv == ["dummy"]:
-                return type("R", (), {"returncode": 0, "stdout": "DONE", "stderr": ""})()
+        def git_fake(argv, **kw):
             calls["n"] += 1
             return type("R", (), {"returncode": 0, "stdout": "!! new.txt", "stderr": ""})()
-        cr.subprocess.run = fake
-        try:
-            ctx = cr.Ctx(dry=False, timeout=30, run_dir=self.tmp / ".cowork" / "runs" / "r1")
-            result = cr.call_ai(ctx, "gemini", "hi", write=True, label="t")
-        finally:
-            cr.subprocess.run = saved_run
+        cr.subprocess.run = git_fake
+
+        ctx = cr.Ctx(dry=False, timeout=30, run_dir=self.tmp / ".cowork" / "runs" / "r1")
+        result = cr.call_ai(ctx, "gemini", "hi", write=True, label="t")
         self.assertEqual(result, "DONE")
         self.assertEqual(calls["n"], 0)        # git status 자체를 부르지 않았다
 
@@ -664,21 +713,18 @@ class TestCallAiIntegrity(unittest.TestCase):
         (할당량 계열 문구가 아닌 일반 실패로 둔다. 재시도 중 문제는 TestCallAiQuotaRetry 에서 따로 본다.)
         """
         calls = {"n": 0}
-        saved_run = cr.subprocess.run
+        cr._run_with_hard_timeout = lambda argv, prompt, timeout, env: cr._ProcResult(
+            1, "", "simulated process failure")
 
-        def fake(argv, **kw):
-            if argv == ["dummy"]:
-                return type("R", (), {"returncode": 1, "stdout": "", "stderr": "simulated process failure"})()
+        def git_fake(argv, **kw):
             calls["n"] += 1
             lines = [] if calls["n"] == 1 else ["!! leaked.txt"]
             return type("R", (), {"returncode": 0, "stdout": "\n".join(lines), "stderr": ""})()
-        cr.subprocess.run = fake
-        try:
-            ctx = cr.Ctx(dry=False, timeout=30, run_dir=self.tmp / ".cowork" / "runs" / "r1")
-            with self.assertRaises(cr.StageError) as c:
-                cr.call_ai(ctx, "gemini", "hi", write=False, label="t")
-        finally:
-            cr.subprocess.run = saved_run
+        cr.subprocess.run = git_fake
+
+        ctx = cr.Ctx(dry=False, timeout=30, run_dir=self.tmp / ".cowork" / "runs" / "r1")
+        with self.assertRaises(cr.StageError) as c:
+            cr.call_ai(ctx, "gemini", "hi", write=False, label="t")
         self.assertIn("leaked.txt", str(c.exception))     # 종료코드 메시지가 아니라 무결성 위반이 보고됨
 
 
